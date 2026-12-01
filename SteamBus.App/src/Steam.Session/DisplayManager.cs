@@ -11,8 +11,13 @@ public class DisplayManager
     private const string HeadlessCommand = "Xvfb";
     private const int MaxRetry = 3;
 
-    public DisplayManager()
+    public DisplayManager() : this(startHeadless: true) { }
+
+    // Tests run without Xvfb, so the client gets $DISPLAY
+    internal DisplayManager(bool startHeadless)
     {
+        if (!startHeadless) return;
+
         _ = Task.Run(async () =>
         {
             int retryCount = 0;
@@ -68,7 +73,7 @@ public class DisplayManager
                     Console.WriteLine($"Error running display manager: {ex.Message}");
                     retryCount++;
 
-                    var processes = Process.GetProcessesByName(HeadlessCommand);
+                    var processes = LeftoverHeadlessDisplay();
                     await ProcessUtils.TerminateProcessesGracefullyAsync(processes, TimeSpan.FromMilliseconds(100));
 
                     await Task.Delay(RetryTime);
@@ -83,6 +88,22 @@ public class DisplayManager
                 }
             }
         });
+    }
+
+    // An Xvfb that holds our display with our arguments, e.g. one an earlier SteamBus left. Other displays are not ours.
+    internal static Process[] LeftoverHeadlessDisplay(string lockDirectory = "/tmp")
+    {
+        try
+        {
+            var pid = int.Parse(File.ReadAllText(Path.Join(lockDirectory, $".X{HeadlessDisplayId.TrimStart(':')}-lock")).Trim());
+            var arguments = File.ReadAllText($"/proc/{pid}/cmdline").Split('\0', StringSplitOptions.RemoveEmptyEntries);
+            if (ProcessUtils.GetLiveProcess(pid) is { } process && process.ProcessName == HeadlessCommand
+                && arguments.TakeLast(HeadlessArguments.Length).SequenceEqual(HeadlessArguments))
+                return [process];
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or OverflowException) { }
+
+        return [];
     }
 
     public string GetHeadlessDisplayId()

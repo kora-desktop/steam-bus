@@ -62,6 +62,9 @@ public class SteamSession : IDisposable
 
   public bool IsReconnecting => !bAborted && !IsLoggedOn && loggingInTask != null;
 
+  // Another Steam client took the account. The session waits for Login() instead of taking it back.
+  public bool IsLoggedInElsewhere { get; private set; }
+
   // Test probes.
   internal int ReconnectAttempts => reconnectPolicy.Attempts;
   internal bool IsAborted => bAborted;
@@ -596,6 +599,7 @@ public class SteamSession : IDisposable
   // A timeout ends the wait, not the login: an established session keeps reconnecting in the background.
   public async Task Login(TimeSpan? credentialsTimeout)
   {
+    IsLoggedInElsewhere = false;
     Console.WriteLine("Connecting to Steam...");
     this.Connect();
     OnAuthUpdated?.Invoke();
@@ -1482,6 +1486,13 @@ public class SteamSession : IDisposable
   {
     Console.WriteLine($"Steam log off received: {loggedOff.Result}");
     if (loggedOff.Result == EResult.Revoked) Abort(true);
+    else if (loggedOff.Result == EResult.LoggedInElsewhere)
+    {
+      // Reconnecting would sign the other client out in turn, so the user chooses when to.
+      IsLoggedInElsewhere = true;
+      Abort(false);
+      OnAuthError?.Invoke(DbusErrors.LoggedInElsewhere);
+    }
   }
 
   public void SaveToken()
