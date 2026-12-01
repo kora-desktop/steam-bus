@@ -302,6 +302,30 @@ public class SessionReconnectTests
     await Holds(() => h.Server.Connections == connections && !h.Session.IsReconnecting, "no reconnect after a revoked token", 1);
   }
 
+  // Taking the account back would sign the other Steam client out, so the session reports it and waits for Login().
+  [Test, Timeout(60_000)]
+  public async Task LoggedInElsewhereIsReportedAndNotTakenBack()
+  {
+    await using var h = await Create();
+    await h.LogOn();
+
+    var connections = h.Server.Connections;
+    h.Post(LoggedOff(EResult.LoggedInElsewhere));
+    await WaitUntil(() => h.Session.IsAborted, "the session stops");
+    h.Server.DropAll();
+    await Holds(() => h.Server.Connections == connections && !h.Session.IsReconnecting, "no reconnect while the other client has the account", 1);
+    Assert.That(h.AuthErrors, Is.EqualTo(new[] { DbusErrors.LoggedInElsewhere }));
+    Assert.That(h.Session.IsLoggedInElsewhere, Is.True);
+
+    // Reconnect: the saved login is reused, nothing is asked again
+    var logons = h.Server.Logons;
+    var login = h.Session.Login();
+    await h.AnswerNextLogon(EResult.OK, logons);
+    await login.WaitAsync(TimeSpan.FromSeconds(10));
+    Assert.That(h.Session.IsLoggedOn, Is.True);
+    Assert.That(h.Session.IsLoggedInElsewhere, Is.False);
+  }
+
   // Steam's maintenance logs clients off before dropping them; only a revoked token ends the session.
   [Test, Timeout(60_000)]
   public async Task ServerLogOffForMaintenanceReconnects()

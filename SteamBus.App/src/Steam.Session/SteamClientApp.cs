@@ -102,13 +102,17 @@ public class SteamClientApp
 
         this.waitForUi = waitForUi;
 
-        // Kill current steam processes if any exist
-        var processes = Process.GetProcessesByName("steam");
+        // A client still running from our Steam root, e.g. one an earlier SteamBus left, would take our arguments
+        var processes = OwnClientProcesses();
         if (processes.Length > 0)
         {
-            endingTask = new();
+            var ending = endingTask = new();
             await ProcessUtils.TerminateProcessesGracefullyAsync(processes, STEAM_FORCEFULLY_QUIT_TIMEOUT);
-            if (endingTask != null) await Task.WhenAny([endingTask.Task, Task.Delay(3000)]);
+            await Task.WhenAny([ending.Task, Task.Delay(3000)]);
+
+            // A leftover we did not start never reports its exit, and a shutdown would wait on it forever
+            ending.TrySetResult();
+            if (endingTask == ending) endingTask = null;
         }
 
         startingTask = new();
@@ -196,7 +200,7 @@ public class SteamClientApp
         if (completedTask == timeoutTask)
         {
             Console.WriteLine("Steam client start has timed out");
-            var steamProcesses = Process.GetProcessesByName("steam");
+            var steamProcesses = OwnClientProcesses();
             await ProcessUtils.TerminateProcessesGracefullyAsync(steamProcesses, TimeSpan.FromSeconds(1));
             throw DbusExceptionHelper.ThrowTimeout();
         }
@@ -548,9 +552,9 @@ public class SteamClientApp
 
     bool ShutdownSteamWithTimeout(TimeSpan timeout)
     {
-        if (RunSteamShutdown() & !WaitForSteamProcessesToExit(timeout))
+        var processes = OwnClientProcesses();
+        if (RunSteamShutdown() & !WaitForSteamProcessesToExit(processes, timeout))
         {
-            var processes = Process.GetProcessesByName("steam");
             ProcessUtils.TerminateProcessesGracefully(processes, TimeSpan.FromSeconds(5));
             return true;
         }
@@ -558,14 +562,14 @@ public class SteamClientApp
         return false;
     }
 
-    bool WaitForSteamProcessesToExit(TimeSpan timeout)
+    bool WaitForSteamProcessesToExit(Process[] processes, TimeSpan timeout)
     {
         var stopwatch = Stopwatch.StartNew();
 
         while (stopwatch.Elapsed < timeout)
         {
-            // Check if any Steam processes are still running
-            bool steamRunning = Process.GetProcessesByName("steam").Any();
+            // Check if any of our Steam processes are still running
+            bool steamRunning = processes.Any(IsAlive);
 
             if (!steamRunning)
             {
@@ -586,9 +590,9 @@ public class SteamClientApp
         if (endingTask != null) await endingTask.Task;
         endingTask = new();
 
-        if (RunSteamShutdown() && !await WaitForSteamProcessesToExitAsync(timeout))
+        var processes = OwnClientProcesses();
+        if (RunSteamShutdown() && !await WaitForSteamProcessesToExitAsync(processes, timeout))
         {
-            var processes = Process.GetProcessesByName("steam");
             await ProcessUtils.TerminateProcessesGracefullyAsync(processes, TimeSpan.FromSeconds(5));
             endingTask?.TrySetResult();
             endingTask = null;
@@ -600,14 +604,14 @@ public class SteamClientApp
         return false;
     }
 
-    async Task<bool> WaitForSteamProcessesToExitAsync(TimeSpan timeout)
+    async Task<bool> WaitForSteamProcessesToExitAsync(Process[] processes, TimeSpan timeout)
     {
         var stopwatch = Stopwatch.StartNew();
 
         while (stopwatch.Elapsed < timeout)
         {
-            // Check if any Steam processes are still running
-            bool steamRunning = Process.GetProcessesByName("steam").Any();
+            // Check if any of our Steam processes are still running
+            bool steamRunning = processes.Any(IsAlive);
 
             if (!steamRunning)
             {
@@ -624,7 +628,7 @@ public class SteamClientApp
 
     public async Task<bool> WaitForSteamCloud(uint userid, uint appid, TimeSpan timeout)
     {
-        bool steamRunning = Process.GetProcessesByName("steam").Any();
+        bool steamRunning = OwnClientProcesses().Length > 0;
         if (!steamRunning)
         {
             return true;
@@ -649,9 +653,69 @@ public class SteamClientApp
         return false;
     }
 
+    // Steam's client writes its pid to steam.pid and holds steam.pipe open while it runs. Like steam.sh, a pid
+    // counts only while its process holds our pipe, so a recycled pid or another HOME's client never does.
+    internal static int? RootClientId()
+    {
+        var home = Environment.GetEnvironmentVariable("HOME") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var configDirectory = Path.Join(home.TrimEnd('/'), ".steam");
+        var pipe = Path.Join(configDirectory, "steam.pipe");
+        try
+        {
+            var pid = int.Parse(File.ReadAllText(Path.Join(configDirectory, "steam.pid")).Trim());
+            foreach (var fd in Directory.EnumerateFileSystemEntries($"/proc/{pid}/fd"))
+            {
+                try
+                {
+                    if (new FileInfo(fd).LinkTarget == pipe) return pid;
+                }
+                catch (IOException) { }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or OverflowException) { }
+
+        return null;
+    }
+
+    // The client we started, the client running from our Steam root, and their descendants named steam.
+    // Any other Steam, e.g. one a workspace runs, is not ours to stop.
+    internal Process[] OwnClientProcesses()
+    {
+        var ids = new List<int>();
+        var started = process;
+        try
+        {
+            if (started != null && !started.HasExited) ids.Add(started.Id);
+        }
+        catch (InvalidOperationException) { }
+        if (RootClientId() is int rootClient && !ids.Contains(rootClient)) ids.Add(rootClient);
+
+        foreach (var root in ids.ToArray())
+        {
+            foreach (var id in ProcessUtils.Descendants(root))
+            {
+                if (!ids.Contains(id) && ProcessUtils.GetLiveProcess(id)?.ProcessName == COMMAND) ids.Add(id);
+            }
+        }
+
+        return ids.Select(ProcessUtils.GetLiveProcess).OfType<Process>().ToArray();
+    }
+
+    static bool IsAlive(Process process)
+    {
+        try
+        {
+            return !process.HasExited;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
     public bool RunSteamShutdown()
     {
-        if (!running || !Process.GetProcessesByName("steam").Any())
+        if (!running || OwnClientProcesses().Length == 0)
         {
             running = false;
             return false;

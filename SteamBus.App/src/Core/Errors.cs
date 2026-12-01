@@ -26,6 +26,7 @@ public static class DbusErrors
     public const string CloudBusy = "inc.kora.Error.CloudBusy";
     public const string AppNotOwned = "inc.kora.Error.AppNotOwned";
     public const string PlayingBlocked = "inc.kora.Error.PlayingBlocked";
+    public const string LoggedInElsewhere = "inc.kora.Error.LoggedInElsewhere";
     public const string NotEnoughSpace = "inc.kora.Error.NotEnoughSpace";
     public const string Permission = "inc.kora.Error.Permission";
     public const string NetworkRequired = "inc.kora.Error.NetworkRequired";
@@ -88,6 +89,11 @@ public static class DbusExceptionHelper
     public static DBusException ThrowPlayingBlocked(string message = "Library is currently in use")
     {
         return new DBusException(DbusErrors.PlayingBlocked, message);
+    }
+
+    public static DBusException ThrowLoggedInElsewhere(string message = "Steam is in use by another app or device")
+    {
+        return new DBusException(DbusErrors.LoggedInElsewhere, message);
     }
 
     public static DBusException ThrowAppNotOwned(string message = "App not owned by current user")

@@ -463,6 +463,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     if (!this.session.IsLoggedOn)
     {
       Console.WriteLine("Not logged in to Steam");
+      if (this.session.IsLoggedInElsewhere) throw DbusExceptionHelper.ThrowLoggedInElsewhere();
       return false;
     }
     if (this.session.SteamUser?.SteamID == null)
