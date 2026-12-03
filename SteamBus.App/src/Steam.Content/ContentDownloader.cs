@@ -46,6 +46,32 @@ public class RequiredDepot
 
 public class ContentDownloader
 {
+  // A DNS lookup with no answer holds every download's start for the resolver's whole timeout.
+  static readonly TimeSpan LancacheDetectTimeout = TimeSpan.FromSeconds(2);
+
+  /// Looks for a Lancache on the local network, giving up after a short wait so a slow resolver
+  /// does not hold the download: Steam's own CDN is used then.
+  static async Task DetectLancacheServer()
+  {
+    var timer = Stopwatch.StartNew();
+    var detect = Client.DetectLancacheServerAsync();
+    try
+    {
+      if (await Task.WhenAny(detect, Task.Delay(LancacheDetectTimeout)) != detect)
+      {
+        Console.WriteLine($"Lancache detection gave no answer in {LancacheDetectTimeout.TotalSeconds:0} s; using Steam's CDN");
+        _ = detect.ContinueWith(task => _ = task.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        return;
+      }
+      await detect;
+      Console.WriteLine($"Lancache detection took {timer.ElapsedMilliseconds} ms");
+    }
+    catch (Exception e)
+    {
+      Console.WriteLine("Failed to detect LancacheServer: {0}", e);
+    }
+  }
+
   public const uint INVALID_DEPOT_ID = uint.MaxValue;
   public const ulong INVALID_MANIFEST_ID = ulong.MaxValue;
   private const string DEFAULT_DOWNLOAD_DIR = "depots";
@@ -413,14 +439,7 @@ public class ContentDownloader
         globalConfig.Save();
 
         this.options = options;
-        try
-        {
-          await Client.DetectLancacheServerAsync();
-        }
-        catch (Exception e)
-        {
-          Console.WriteLine("Failed to detect LancacheServer: {0}", e);
-        }
+        await DetectLancacheServer();
         if (Client.UseLancacheServer)
         {
           Console.WriteLine("Using LanCache server for downloads");
@@ -445,7 +464,9 @@ public class ContentDownloader
         var isUgc = options.IsUgc;
         var disabledDlc = options.DisabledDLC;
 
+        var appInfoTimer = Stopwatch.StartNew();
         await this.session.RequestAppInfo(appId);
+        Console.WriteLine($"DownloadAppAsync({appId}): App info ready in {appInfoTimer.ElapsedMilliseconds} ms");
 
         Console.WriteLine($"DownloadAppAsync({appId}): Checking account access. IsLoggedOn={session.IsLoggedOn}, PackageIDs count={session.PackageIDs?.Count}, PackageInfo count={session.PackageInfo.Count}");
         if (!await AccountHasAccess(appId))
