@@ -43,6 +43,8 @@ public class SteamClientApp
     // Set by a caller that starts the client again itself after such an exit, and reports completion then
     public bool DeferCompletionAfterExit { get; set; }
     private bool updateInstalled;
+    // The bootstrapper's last download failed and none finished since: an exit then is a download failure
+    private bool downloadFailed;
     private TaskCompletionSource? installedAfterExit;
     private TaskCompletionSource? outputClosed;
     public bool loginFailed { get; private set; }
@@ -101,6 +103,11 @@ public class SteamClientApp
     public static bool IsUpdateInstalledLine(string line) =>
         line.Contains("Update complete");
 
+    // The bootstrapper's own download errors, such as "Error: Download failed: http error 0 (...)"
+    public static bool IsDownloadErrorLine(string line) =>
+        line.Contains("Download failed", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("http error", StringComparison.OrdinalIgnoreCase);
+
     // waitForUi: false returns as soon as the client runs, a client without an account never shows a UI
     public async Task Start(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi = true)
     {
@@ -135,6 +142,7 @@ public class SteamClientApp
         if (!UpdateInstalledBeforeExit) UpdateSteps.Reset();
         UpdateInstalledBeforeExit = false;
         updateInstalled = false;
+        downloadFailed = false;
 
         running = true;
         isReady = false;
@@ -247,6 +255,9 @@ public class SteamClientApp
     internal void OnClientOutput(string line)
     {
         var hasRunningString = IsClientUiLine(line);
+
+        if (IsDownloadErrorLine(line)) downloadFailed = true;
+        else if (line.Contains("Download Complete")) downloadFailed = false;
 
         // Client starting up, so reset initial variables
         if (line.Contains("Running Steam on"))
@@ -609,9 +620,11 @@ public class SteamClientApp
         }
         else
         {
-            Console.WriteLine("Steam client update has failed");
+            // A client that exits or crashes mid-update without a download error did not fail to download
+            var error = downloadFailed ? DbusErrors.DownloadFailed : DbusErrors.DependencyError;
+            Console.WriteLine($"Steam client update has failed: {error}");
             UpdateSteps.Reset();
-            OnDependencyInstallFailed?.Invoke((STEAM_CLIENT_APP_ID.ToString(), DbusErrors.DownloadFailed));
+            OnDependencyInstallFailed?.Invoke((STEAM_CLIENT_APP_ID.ToString(), error));
             ended?.TrySetCanceled();
         }
     }

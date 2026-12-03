@@ -93,7 +93,7 @@ public class ClientSetupTests
     Assert.That(ClientSetup.IsInstalled(root), Is.True);
   }
 
-  sealed record Signal(string Kind, uint Step = 0, uint Steps = 0);
+  sealed record Signal(string Kind, uint Step = 0, uint Steps = 0, string Error = "");
 
   static async Task<(SteamClientApp, List<Signal>)> Updating(bool defer)
   {
@@ -110,7 +110,7 @@ public class ClientSetupTests
     var signals = new List<Signal>();
     app.OnDependencyInstallStepChanged = step => signals.Add(new Signal("step", step.step, step.steps));
     app.OnDependencyInstallCompleted = _ => signals.Add(new Signal("completed"));
-    app.OnDependencyInstallFailed = _ => signals.Add(new Signal("failed"));
+    app.OnDependencyInstallFailed = failed => signals.Add(new Signal("failed", Error: failed.error));
     foreach (var line in FirstDownloadUntilInstalling) app.OnClientOutput(line);
     Assert.That(app.updating, Is.True);
     return (app, signals);
@@ -166,6 +166,19 @@ public class ClientSetupTests
 
     Assert.That(ended.Task.IsCanceled, Is.True);
     Assert.That(app.UpdateInstalledBeforeExit, Is.False);
-    Assert.That(signals.Last().Kind, Is.EqualTo("failed"));
+    Assert.That(signals.Last(), Is.EqualTo(new Signal("failed", Error: DbusErrors.DependencyError)));
+  }
+
+  [Test]
+  public async Task AClientThatExitsAfterItsDownloadFailedReportsADownloadFailure()
+  {
+    var (app, signals) = await Updating(defer: true);
+    var ended = app.updateEndedTask!;
+
+    app.OnClientOutput("[2026-12-03 10:47:50] Error: Download failed: http error 0 (client-download.steampowered.com/client/steam_client_ubuntu12)");
+    app.OnClientExited(1);
+    await Settled(ended);
+
+    Assert.That(signals.Last(), Is.EqualTo(new Signal("failed", Error: DbusErrors.DownloadFailed)));
   }
 }
