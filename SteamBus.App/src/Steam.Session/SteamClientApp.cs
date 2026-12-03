@@ -33,8 +33,18 @@ public class SteamClientApp
     public Action<string>? OnLaunchReady;
     public Action<(string appId, string error)>? OnLaunchError;
 
+    // How long a client that exited mid-update has for its leftover bootstrapper to say the update is installed
+    internal TimeSpan UpdateExitGrace { get; init; } = TimeSpan.FromSeconds(60);
+
     public bool running { get; private set; }
     public bool updating { get; private set; }
+    // The client we started exited after its bootstrapper installed the update, a new start finishes it
+    public bool UpdateInstalledBeforeExit { get; private set; }
+    // Set by a caller that starts the client again itself after such an exit, and reports completion then
+    public bool DeferCompletionAfterExit { get; set; }
+    private bool updateInstalled;
+    private TaskCompletionSource? installedAfterExit;
+    private TaskCompletionSource? outputClosed;
     public bool loginFailed { get; private set; }
     public bool isLoggedIn { get; private set; }
     private bool isReady;
@@ -121,6 +131,11 @@ public class SteamClientApp
         updateEndedTask = new();
         updateInstalledWatchdog = null;
 
+        // A start after an exit that installed the update continues that update's steps
+        if (!UpdateInstalledBeforeExit) UpdateSteps.Reset();
+        UpdateInstalledBeforeExit = false;
+        updateInstalled = false;
+
         running = true;
         isReady = false;
         loginFailed = false;
@@ -174,6 +189,9 @@ public class SteamClientApp
 
         process.OutputDataReceived += OnOutputDataReceived;
         process.ErrorDataReceived += OnErrorDataReceived;
+        // Closes once every process holding the client's stderr is gone, the bootstrapper included
+        var closed = outputClosed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.ErrorDataReceived += (_, e) => { if (e.Data == null) closed.TrySetResult(); };
         process.Exited += OnExited;
 
         process.Start();
@@ -256,9 +274,14 @@ public class SteamClientApp
                 OnUpdateCompleted();
         }
 
-        // Fallback in case the restarted client output is not recognised
-        if (updating && IsUpdateInstalledLine(line))
-            StartUpdateInstalledWatchdog();
+        if (IsUpdateInstalledLine(line) && (updating || installedAfterExit != null))
+        {
+            updateInstalled = true;
+            installedAfterExit?.TrySetResult();
+
+            // Fallback in case the restarted client output is not recognised
+            if (updating) StartUpdateInstalledWatchdog();
+        }
 
         // Mark steam client as started when it outputs this string, a client that never shows a UI is started once it runs
         if (startingTask != null && (IsClientStartedLine(line) || (!waitForUi && IsClientRunningLine(line))))
@@ -349,6 +372,7 @@ public class SteamClientApp
             {
                 // The restarted client downloads again, so the last step's watchdog no longer applies
                 updateInstalledWatchdog = null;
+                updateInstalled = false;
                 ReportUpdateStep();
             }
 
@@ -398,7 +422,9 @@ public class SteamClientApp
                 Console.WriteLine("Steam client update has started");
                 updating = true;
                 OnUpdateStarted(updatingToVersion, totalBytesValue);
-                UpdateSteps.Start();
+                // Steps left from a client that exited after installing one go on from there
+                if (UpdateSteps.Step > 0) UpdateSteps.Continue();
+                else UpdateSteps.Start();
                 if (match.Success) UpdateSteps.OnDownloadProgress(totalBytesValue);
                 ReportUpdateStep();
             }
@@ -508,8 +534,20 @@ public class SteamClientApp
         // Reload depot config store in case steam client changed the manifests
         _ = toolsDepotConfigStore.Reload();
 
-        Console.WriteLine($"Steam client exited with code {process?.ExitCode}");
+        int? exitCode = null;
+        try
+        {
+            exitCode = process?.ExitCode;
+        }
+        catch (InvalidOperationException) { }
         process = null;
+
+        OnClientExited(exitCode);
+    }
+
+    internal void OnClientExited(int? exitCode)
+    {
+        Console.WriteLine($"Steam client exited with code {exitCode}");
 
         updateInstalledWatchdog = null;
         bool wasUpdating;
@@ -518,11 +556,19 @@ public class SteamClientApp
             wasUpdating = updating;
             updating = false;
         }
-        UpdateSteps.Reset();
+
+        // The update is settled once its bootstrapper is done, which can outlive the process we started
+        var ended = updateEndedTask;
+        updateEndedTask = null;
         if (wasUpdating)
         {
-            Console.WriteLine("Steam client update has failed");
-            OnDependencyInstallFailed?.Invoke((STEAM_CLIENT_APP_ID.ToString(), DbusErrors.DownloadFailed));
+            installedAfterExit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _ = SettleUpdateAfterExit(exitCode, outputClosed, installedAfterExit, ended);
+        }
+        else
+        {
+            UpdateSteps.Reset();
+            ended?.TrySetCanceled();
         }
 
         running = false;
@@ -534,13 +580,42 @@ public class SteamClientApp
         runningTask = null;
         readyTask?.TrySetResult();
         readyTask = null;
-        updateEndedTask?.TrySetCanceled();
-        updateEndedTask = null;
         updateStartedTask?.TrySetCanceled();
         updateStartedTask = null;
 
         AppDomain.CurrentDomain.ProcessExit -= OnMainProcessExit;
         Console.CancelKeyPress -= OnMainProcessExit;
+    }
+
+    // A client killed while installing (exit 137) leaves its bootstrapper running, which still finishes the
+    // update and says so. Only an update it never finished has failed.
+    private async Task SettleUpdateAfterExit(int? exitCode, TaskCompletionSource? closed, TaskCompletionSource installed, TaskCompletionSource? ended)
+    {
+        if (!updateInstalled)
+            await Task.WhenAny(closed?.Task ?? Task.Delay(Timeout.Infinite), installed.Task, Task.Delay(UpdateExitGrace));
+
+        if (ReferenceEquals(installedAfterExit, installed)) installedAfterExit = null;
+
+        if (updateInstalled)
+        {
+            Console.WriteLine($"Steam client exited with code {exitCode} after its update was installed");
+            UpdateInstalledBeforeExit = true;
+            toolsDepotConfigStore.SetDownloadStage(STEAM_CLIENT_APP_ID, null);
+            toolsDepotConfigStore.Save(STEAM_CLIENT_APP_ID);
+            if (!DeferCompletionAfterExit)
+            {
+                UpdateSteps.Reset();
+                OnDependencyInstallCompleted?.Invoke(STEAM_CLIENT_APP_ID.ToString());
+            }
+            ended?.TrySetResult();
+        }
+        else
+        {
+            Console.WriteLine("Steam client update has failed");
+            UpdateSteps.Reset();
+            OnDependencyInstallFailed?.Invoke((STEAM_CLIENT_APP_ID.ToString(), DbusErrors.DownloadFailed));
+            ended?.TrySetCanceled();
+        }
     }
 
     private void OnMainProcessExit(object? sender, EventArgs e)

@@ -99,6 +99,10 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   public event Action<CloudSyncFailure>? OnCloudSyncFailed;
 
   private SteamClientApp steamClientApp;
+  // Starts of the client one setup makes before it gives up on a client that keeps exiting mid-update
+  private const int MAX_CLIENT_SETUP_STARTS = 3;
+  private readonly object clientSetupLock = new();
+  private Task? clientSetup;
   public event Action<InstallStartedDescription>? OnDependencyInstallStarted;
   public event Action<InstallProgressedDescription>? OnDependencyInstallProgressed;
   public event Action<string>? OnDependencyInstallCompleted;
@@ -325,57 +329,147 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   // Starts installation of all the required dependencies
   Task IPluginDependencies.InstallAllRequiredDependenciesAsync()
   {
-    steamClientApp.OnUpdateStarted();
-
-    _ = Task.Run(async () =>
+    lock (clientSetupLock)
     {
-      Console.WriteLine("Triggering steam client update");
-
-      // Set once the update is in progress, an exit of the client from then on is reported as failed by the client itself
-      var awaitingUpdateEnd = false;
-
-      try
+      var need = ClientSetup.Busy(clientSetup is { IsCompleted: false }, steamClientApp.updating, steamClientApp.running);
+      if (need is ClientSetupNeed busy)
       {
-        try
-        {
-          await steamClientApp.Start(0, "", "", false, waitForUi: false);
-
-          if (!steamClientApp.updating)
-          {
-            Console.WriteLine("No update is needed for steam client");
-
-            // Wait for the client to exit before reporting, so a launch right after does not run into a client that is shutting down
-            await steamClientApp.ShutdownSteamWithTimeoutAsync(SteamClientApp.STEAM_HEADLESS_SHUTDOWN_TIMEOUT);
-            OnDependencyInstallCompleted?.Invoke(SteamClientApp.STEAM_CLIENT_APP_ID.ToString());
-            return;
-          }
-        }
-        catch (DBusException exception)
-        {
-          if (exception.ErrorName != DbusErrors.DependencyUpdateRequired)
-            throw;
-        }
-
-        awaitingUpdateEnd = true;
-        if (steamClientApp.updateEndedTask != null) await steamClientApp.updateEndedTask.Task;
-
-        Console.WriteLine("Steam client update finished successfully");
+        if (!SkipClientSetup(busy)) Console.WriteLine("Steam client setup is already under way");
+        return Task.CompletedTask;
       }
-      catch (Exception exception)
-      {
-        Console.Error.WriteLine($"Error occurred when performing steam client update, err:{exception}");
 
-        // A cancelled update was already reported as failed when the client exited, any other cancellation was not
-        if (!(awaitingUpdateEnd && exception is TaskCanceledException))
-          OnDependencyInstallFailed?.Invoke((SteamClientApp.STEAM_CLIENT_APP_ID.ToString(), exception is DBusException dbusException ? dbusException.ErrorName : DbusErrors.DependencyError));
-      }
-      finally
-      {
-        steamClientApp.RunSteamShutdown();
-      }
-    });
+      // Counts as a running setup while the client's version is asked for, so a second request waits for it
+      clientSetup = Task.Run(() => CheckAndSetUpClient());
+    }
 
     return Task.CompletedTask;
+  }
+
+  // Reports a setup that has nothing to do as finished, false when another setup reports its own end
+  bool SkipClientSetup(ClientSetupNeed need)
+  {
+    var reason = need switch
+    {
+      ClientSetupNeed.ClientRunning => "Steam client is running and keeps itself up to date",
+      ClientSetupNeed.UpToDate => "Steam client is up to date",
+      ClientSetupNeed.RecentlyChecked => "Steam client version could not be checked, and it was found up to date less than 6 hours ago",
+      _ => null,
+    };
+    if (reason == null) return false;
+
+    Console.WriteLine($"{reason}, not starting it");
+    OnDependencyInstallCompleted?.Invoke(SteamClientApp.STEAM_CLIENT_APP_ID.ToString());
+    return true;
+  }
+
+  // Compares the installed client with the latest one on Valve's update hosts, and only starts it when it is
+  // missing or outdated. When no host answers, a check less than 6 hours old stands in.
+  async Task CheckAndSetUpClient()
+  {
+    var stamp = ClientSetup.CheckedStampPath();
+    var root = SteamConfig.GetConfigDirectory();
+    var installed = ClientSetup.IsInstalled(root);
+    var version = ClientVersionState.Unknown;
+    try
+    {
+      if (installed) version = await ClientVersionCheck.CheckAsync(root);
+    }
+    catch (Exception e)
+    {
+      Console.Error.WriteLine($"Could not check the Steam client version: {e}");
+    }
+
+    ClientSetupNeed need;
+    lock (clientSetupLock)
+    {
+      need = ClientSetup.Need(false, steamClientApp.updating, steamClientApp.running, installed, version, ClientSetup.LastChecked(stamp), DateTime.UtcNow);
+      if (need == ClientSetupNeed.Run) steamClientApp.OnUpdateStarted();
+    }
+
+    if (need == ClientSetupNeed.UpToDate) ClientSetup.MarkChecked(stamp, DateTime.UtcNow);
+    if (need != ClientSetupNeed.Run)
+    {
+      SkipClientSetup(need);
+      return;
+    }
+
+    await SetUpClient(stamp);
+  }
+
+  // Starts the client until it has installed or updated itself. A client that exits once its update is
+  // installed is started again to finish, a fresh install takes two downloads with a restart between them.
+  async Task SetUpClient(string stamp)
+  {
+    Console.WriteLine("Triggering steam client update");
+    steamClientApp.DeferCompletionAfterExit = true;
+
+    try
+    {
+      for (var start = 1; ; start++)
+      {
+        // Set once the update is in progress, an exit of the client from then on is reported by the client itself
+        var awaitingUpdateEnd = false;
+
+        try
+        {
+          try
+          {
+            await steamClientApp.Start(0, "", "", false, waitForUi: false);
+
+            if (!steamClientApp.updating)
+            {
+              Console.WriteLine("No update is needed for steam client");
+
+              // Wait for the client to exit before reporting, so a launch right after does not run into a client that is shutting down
+              await steamClientApp.ShutdownSteamWithTimeoutAsync(SteamClientApp.STEAM_HEADLESS_SHUTDOWN_TIMEOUT);
+              ClientSetup.MarkChecked(stamp, DateTime.UtcNow);
+              OnDependencyInstallCompleted?.Invoke(SteamClientApp.STEAM_CLIENT_APP_ID.ToString());
+              return;
+            }
+          }
+          catch (DBusException exception) when (exception.ErrorName == DbusErrors.DependencyUpdateRequired) { }
+
+          awaitingUpdateEnd = true;
+          if (steamClientApp.updateEndedTask != null) await steamClientApp.updateEndedTask.Task;
+
+          if (steamClientApp.UpdateInstalledBeforeExit)
+          {
+            if (start < MAX_CLIENT_SETUP_STARTS)
+            {
+              Console.WriteLine("Steam client exited after installing its update, starting it again to finish");
+              continue;
+            }
+
+            Console.Error.WriteLine($"Steam client exited during its update {start} times in a row, giving up");
+            ClientSetup.ForgetCheck(stamp);
+            OnDependencyInstallFailed?.Invoke((SteamClientApp.STEAM_CLIENT_APP_ID.ToString(), DbusErrors.DependencyError));
+            return;
+          }
+
+          Console.WriteLine("Steam client update finished successfully");
+          ClientSetup.MarkChecked(stamp, DateTime.UtcNow);
+          return;
+        }
+        catch (Exception exception)
+        {
+          Console.Error.WriteLine($"Error occurred when performing steam client update, err:{exception}");
+          ClientSetup.ForgetCheck(stamp);
+
+          // A cancelled update was already reported as failed by the client, any other error was not
+          if (!(awaitingUpdateEnd && exception is TaskCanceledException))
+            OnDependencyInstallFailed?.Invoke((SteamClientApp.STEAM_CLIENT_APP_ID.ToString(), exception is DBusException dbusException ? dbusException.ErrorName : DbusErrors.DependencyError));
+          return;
+        }
+        finally
+        {
+          steamClientApp.RunSteamShutdown();
+        }
+      }
+    }
+    finally
+    {
+      steamClientApp.DeferCompletionAfterExit = false;
+    }
   }
 
   Task<IDisposable> IPluginDependencies.WatchInstallStartedAsync(Action<InstallStartedDescription> reply)
