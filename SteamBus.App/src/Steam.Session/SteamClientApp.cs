@@ -194,7 +194,7 @@ public class SteamClientApp
         process.ErrorDataReceived += (_, e) => { if (e.Data == null) closed.TrySetResult(); };
         process.Exited += OnExited;
 
-        process.Start();
+        ProcessLauncher.Start(process);
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
 
