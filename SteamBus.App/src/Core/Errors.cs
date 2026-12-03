@@ -86,6 +86,12 @@ public static class DbusExceptionHelper
         return new DBusException(DbusErrors.DependencyError, message);
     }
 
+    // error is DependencyError, or the download error the client printed before it exited
+    public static DBusException ThrowClientExited(string error, string message = "The Steam client exited before it started")
+    {
+        return new DBusException(error, message);
+    }
+
     public static DBusException ThrowPlayingBlocked(string message = "Library is currently in use")
     {
         return new DBusException(DbusErrors.PlayingBlocked, message);

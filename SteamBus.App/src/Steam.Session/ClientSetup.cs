@@ -1,4 +1,5 @@
 using System.Globalization;
+using Playtron.Plugin;
 using Xdg.Directories;
 
 // What a request to set up the Steam client has to do
@@ -47,6 +48,12 @@ public static class ClientSetup
     // The bootstrapper alone has no steamclient.so, an installed client has one
     public static bool IsInstalled(string steamRoot) =>
         new[] { "ubuntu12_32", "ubuntu12_64", "linux64" }.Any(dir => File.Exists(Path.Join(steamRoot, dir, "steamclient.so")));
+
+    // The client's install record outlives its files, e.g. a deleted Steam folder, which only a new setup puts back
+    public static InstalledAppDescription[] Present(InstalledAppDescription[] dependencies, string steamRoot) =>
+        IsInstalled(steamRoot)
+            ? dependencies
+            : dependencies.Where(dependency => dependency.AppId != SteamClientApp.STEAM_CLIENT_APP_ID.ToString()).ToArray();
 
     public static string CheckedStampPath() =>
         Path.Join(BaseDirectory.DataHome, "steambus", "tools", "steam", "last-check");

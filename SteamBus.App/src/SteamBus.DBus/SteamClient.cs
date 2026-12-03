@@ -296,7 +296,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   // Gets a list of all installed dependencies
   Task<InstalledAppDescription[]> IPluginDependencies.GetInstalledDependenciesAsync()
   {
-    return Task.FromResult(dependenciesStore.GetInstalledAppInfo());
+    return Task.FromResult(ClientSetup.Present(dependenciesStore.GetInstalledAppInfo(), SteamConfig.GetConfigDirectory()));
   }
 
   // Gets info about a single dependency item
