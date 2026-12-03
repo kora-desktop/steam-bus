@@ -29,6 +29,10 @@ public class QrSignInTests
   [SetUp]
   public async Task Start()
   {
+    // NUnit reuses one fixture instance for every test
+    sessions.Clear();
+    codes.Clear();
+    errors.Clear();
     server = new FakeCmServer();
     steam = new ScriptedSteam();
     var library = Directory.CreateDirectory(Path.Join(BaseDirectory.DataHome, "steambus-qr-library")).FullName;
