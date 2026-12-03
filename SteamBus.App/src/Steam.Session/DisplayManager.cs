@@ -111,6 +111,19 @@ public class DisplayManager
         return IsRunning ? HeadlessDisplayId : Environment.GetEnvironmentVariable("DISPLAY") ?? ":0";
     }
 
+    // Starts the client on our display. GTK picks Wayland over $DISPLAY, so the setup dialogs its
+    // bootstrapper shows with zenity opened on whatever workspace was on screen; on the headless
+    // display they stay hidden with the client.
+    public void ShowOn(ProcessStartInfo startInfo) => ShowOn(startInfo, IsRunning);
+
+    internal static void ShowOn(ProcessStartInfo startInfo, bool headless)
+    {
+        startInfo.EnvironmentVariables["DISPLAY"] = headless ? HeadlessDisplayId : Environment.GetEnvironmentVariable("DISPLAY") ?? ":0";
+        if (!headless) return;
+        startInfo.EnvironmentVariables.Remove("WAYLAND_DISPLAY");
+        startInfo.EnvironmentVariables["GDK_BACKEND"] = "x11";
+    }
+
     public bool IsRunningStatus()
     {
         return IsRunning;

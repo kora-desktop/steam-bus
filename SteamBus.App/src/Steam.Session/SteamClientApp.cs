@@ -161,10 +161,6 @@ public class SteamClientApp
             arguments.Add(username);
         }
 
-        var display = displayManager.GetHeadlessDisplayId();
-
-        Console.WriteLine($"Launching steam client: DISPLAY={display} LANG=C {COMMAND} {string.Join(" ", arguments)}");
-
         var startInfo = new ProcessStartInfo
         {
             FileName = COMMAND,
@@ -174,6 +170,9 @@ public class SteamClientApp
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        displayManager.ShowOn(startInfo);
+
+        Console.WriteLine($"Launching steam client: DISPLAY={startInfo.EnvironmentVariables["DISPLAY"]} LANG=C {COMMAND} {string.Join(" ", arguments)}");
 
         if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
         {
@@ -183,7 +182,6 @@ public class SteamClientApp
         }
 
         startInfo.EnvironmentVariables["DBUS_FATAL_WARNINGS"] = "0";
-        startInfo.EnvironmentVariables["DISPLAY"] = display;
         startInfo.EnvironmentVariables["LANG"] = "C";
         process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
 
