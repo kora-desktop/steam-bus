@@ -231,7 +231,7 @@ public class QrSignInTests
     }
   }
 
-  sealed class OfflineNetwork : global::INetworkManager
+  internal sealed class OfflineNetwork : global::INetworkManager
   {
     public ObjectPath ObjectPath => new("/test/network");
     public Task<T> GetAsync<T>(string propertyName) => Task.FromResult(default(T)!);
