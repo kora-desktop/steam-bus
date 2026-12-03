@@ -41,6 +41,7 @@ public class TwoFactorLogTests
   {
     Console.SetOut(stdout);
     Console.SetError(stderr);
+    captured.Dispose();
   }
 
   async Task<string> SendWhileWaiting(Func<IAuthenticator, Task<string>> ask)
