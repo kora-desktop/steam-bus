@@ -93,9 +93,12 @@ public class SteamSession : IDisposable
   int seq; // more hack fixes
   bool isLoadingLibrary = true;
   bool loggingInWithQrCode = false;
-  AuthSession? authSession;
-  QrAuthSession? qrAuthSession;
+  IPendingSignIn? authSession;
+  IQrSignIn? qrAuthSession;
   public Action<string>? OnNewQrCode;
+  // The QR sign-in expired without an approval; its code is dead and a new session can show a fresh one.
+  public Action? OnQrSignInExpired;
+  internal ISteamSignIn SignIn { get; init; } = SteamKitSignIn.Instance;
   public Action<ProviderItem[]>? OnLibraryUpdated;
   readonly CancellationTokenSource abortedToken = new();
 
@@ -908,6 +911,10 @@ public class SteamSession : IDisposable
   }
 
 
+  static bool QrExpired(EResult result) =>
+    result is EResult.Expired or EResult.FileNotFound or EResult.Timeout;
+
+
   private void Reconnect()
   {
     Console.WriteLine($"Reconnect: called. waitingToRetry={waitingToRetry}, bIsConnectionRecovery={bIsConnectionRecovery}, IsConnected={SteamClient.IsConnected}");
@@ -938,7 +945,7 @@ public class SteamSession : IDisposable
       Console.Write("No credentials specified. Initializing QR flow");
       try
       {
-        qrAuthSession = await SteamClient.Authentication.BeginAuthSessionViaQRAsync(new AuthSessionDetails
+        qrAuthSession = await SignIn.BeginQrAsync(SteamClient, new AuthSessionDetails
         {
           DeviceFriendlyName = $"{Environment.MachineName} (SteamBus)",
         });
@@ -979,7 +986,7 @@ public class SteamSession : IDisposable
       {
         try
         {
-          authSession = await SteamClient.Authentication.BeginAuthSessionViaCredentialsAsync(new AuthSessionDetails
+          authSession = await SignIn.BeginCredentialsAsync(SteamClient, new AuthSessionDetails
           {
             Username = logonDetails.Username,
             Password = logonDetails.Password,
@@ -1022,6 +1029,7 @@ public class SteamSession : IDisposable
           }
 
           Abort(false);
+          return;
         }
         catch (Exception ex)
         {
@@ -1068,6 +1076,13 @@ public class SteamSession : IDisposable
           Reconnect();
         }
 
+        return;
+      }
+      catch (AuthenticationException ex) when (QrExpired(ex.Result))
+      {
+        Console.WriteLine($"QR sign-in ended without an approval: {ex.Result}");
+        Abort(false);
+        OnQrSignInExpired?.Invoke();
         return;
       }
       catch (Exception ex)
