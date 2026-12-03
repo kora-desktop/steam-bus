@@ -70,6 +70,16 @@ public class ClientUpdateSteps
         return (step, steps) != (Step, Steps);
     }
 
+    // A client started again after it exited with a step installed downloads the next one
+    public void Continue()
+    {
+        Step++;
+        Steps = Math.Max(Steps, Step - 1 + ExpectedSteps(manifest, architecture));
+        downloaded = false;
+        installing = false;
+        TotalBytes = 0;
+    }
+
     public void OnDownloadProgress(ulong totalBytes)
     {
         downloaded = true;

@@ -1,0 +1,171 @@
+using System.Runtime.InteropServices;
+using Steam.Config;
+using Xdg.Directories;
+
+namespace SteamBus.Tests.Session;
+
+// In this namespace for PrivateHome: an update writes the client's depot config.
+public class ClientSetupTests
+{
+  static readonly DateTime Now = new(2026, 12, 3, 16, 0, 0, DateTimeKind.Utc);
+
+  // The 32-bit client's download of a fresh install, up to the bootstrapper installing it
+  static readonly string[] FirstDownloadUntilInstalling = [
+    "[2026-12-03 10:46:59] Downloaded new manifest: /steam_client_ubuntu12 version 1792618285, installed version 0, existing pending version 0",
+    "[2026-12-03 10:47:00] Downloading update (3,107 of 504,927 KB)...",
+    "[2026-12-03 10:47:00] Set status message: Downloading update (3,107 of 504,927 KB)...",
+    "[2026-12-03 10:47:19] Downloading update (504,927 of 504,927 KB)...",
+    "[2026-12-03 10:47:19] Download Complete.",
+    "[2026-12-03 10:47:19] Extracting package...",
+    "[2026-12-03 10:47:37] Installing update...",
+  ];
+
+  // What the bootstrapper still printed after the client we started was killed (12-03 on a laptop, exit 137)
+  static readonly string[] BootstrapperAfterKill = [
+    "[2026-12-03 10:47:43] Cleaning up...",
+    "[2026-12-03 10:47:43] Update complete, launching...",
+    "UpdateUI: skip show logo",
+    "[2026-12-03 10:47:43] Shutdown",
+    "[2026-12-03 10:47:44] No more messages are expected - exiting",
+  ];
+
+  // The 64-bit client's download, printed by the client started again
+  static readonly string[] SecondDownload = [
+    "[2026-10-28 11:54:25] Downloaded new manifest: /steam_client_steamrt64 version 1792618285, installed version 0, existing pending version 0",
+    "[2026-10-28 11:54:26] Downloading update (9,995 of 424,455 KB)...",
+    "[2026-10-28 11:54:26] Set status message: Downloading update (9,995 of 424,455 KB)...",
+  ];
+
+  [Test]
+  public void AnOpenWithAnUpToDateClientDoesNotStartIt()
+  {
+    Assert.That(ClientSetup.Need(false, false, false, true, ClientVersionState.Unknown, Now.AddHours(-1), Now), Is.EqualTo(ClientSetupNeed.RecentlyChecked));
+  }
+
+  [Test]
+  public void AnOpenWithARunningClientLeavesItRunning()
+  {
+    Assert.That(ClientSetup.Need(false, false, true, true, ClientVersionState.Unknown, null, Now), Is.EqualTo(ClientSetupNeed.ClientRunning));
+  }
+
+  [Test]
+  public void AnOpenWithNoClientRunsSetupOnce()
+  {
+    Assert.That(ClientSetup.Need(false, false, false, false, ClientVersionState.Unknown, null, Now), Is.EqualTo(ClientSetupNeed.Run));
+    // Opening the page again while that setup runs does not start another
+    Assert.That(ClientSetup.Need(true, true, true, false, ClientVersionState.Unknown, null, Now), Is.EqualTo(ClientSetupNeed.AlreadyRunning));
+    Assert.That(ClientSetup.Need(false, true, true, false, ClientVersionState.Unknown, null, Now), Is.EqualTo(ClientSetupNeed.Updating));
+  }
+
+  [TestCase(-7.0, true, ClientSetupNeed.Run)]
+  [TestCase(-1.0, false, ClientSetupNeed.Run)]
+  [TestCase(1.0, true, ClientSetupNeed.Run)]
+  [TestCase(-5.9, true, ClientSetupNeed.RecentlyChecked)]
+  public void OnlyARecentCheckOfAnInstalledClientCounts(double hoursAgo, bool installed, ClientSetupNeed need)
+  {
+    Assert.That(ClientSetup.Need(false, false, false, installed, ClientVersionState.Unknown, Now.AddHours(hoursAgo), Now), Is.EqualTo(need));
+  }
+
+  [Test]
+  public void TheCheckIsRecordedAndForgotten()
+  {
+    var stamp = Path.Join(Directory.CreateTempSubdirectory("steambus-check-").FullName, "steam", "last-check");
+    Assert.That(ClientSetup.LastChecked(stamp), Is.Null);
+
+    ClientSetup.MarkChecked(stamp, Now);
+    Assert.That(ClientSetup.LastChecked(stamp), Is.EqualTo(Now));
+
+    ClientSetup.ForgetCheck(stamp);
+    Assert.That(ClientSetup.LastChecked(stamp), Is.Null);
+  }
+
+  [Test]
+  public void OnlyAClientWithItsLibraryIsInstalled()
+  {
+    var root = Directory.CreateTempSubdirectory("steambus-root-").FullName;
+    // The bootstrapper alone
+    Directory.CreateDirectory(Path.Join(root, "ubuntu12_32"));
+    File.WriteAllText(Path.Join(root, "ubuntu12_32", "steam"), "");
+    Assert.That(ClientSetup.IsInstalled(root), Is.False);
+
+    Directory.CreateDirectory(Path.Join(root, "ubuntu12_64"));
+    File.WriteAllText(Path.Join(root, "ubuntu12_64", "steamclient.so"), "");
+    Assert.That(ClientSetup.IsInstalled(root), Is.True);
+  }
+
+  sealed record Signal(string Kind, uint Step = 0, uint Steps = 0);
+
+  static async Task<(SteamClientApp, List<Signal>)> Updating(bool defer)
+  {
+    var tools = Directory.CreateDirectory(Path.Join(BaseDirectory.DataHome, "steambus", "tools")).FullName;
+    var store = await DepotConfigStore.CreateAsync([]);
+    var toolsStore = await DepotConfigStore.CreateAsync([tools]);
+    // The display is only used to start the client, which these tests never do
+    var app = new SteamClientApp(null!, store, toolsStore)
+    {
+      UpdateSteps = new(Architecture.X64),
+      UpdateExitGrace = TimeSpan.FromMilliseconds(200),
+      DeferCompletionAfterExit = defer,
+    };
+    var signals = new List<Signal>();
+    app.OnDependencyInstallStepChanged = step => signals.Add(new Signal("step", step.step, step.steps));
+    app.OnDependencyInstallCompleted = _ => signals.Add(new Signal("completed"));
+    app.OnDependencyInstallFailed = _ => signals.Add(new Signal("failed"));
+    foreach (var line in FirstDownloadUntilInstalling) app.OnClientOutput(line);
+    Assert.That(app.updating, Is.True);
+    return (app, signals);
+  }
+
+  static async Task Settled(TaskCompletionSource ended)
+  {
+    await Task.WhenAny(ended.Task, Task.Delay(TimeSpan.FromSeconds(10)));
+    Assert.That(ended.Task.IsCompleted, Is.True, "The update was never settled");
+  }
+
+  [Test]
+  public async Task AClientKilledWhileInstallingWhoseUpdateFinishesHasNotFailed()
+  {
+    var (app, signals) = await Updating(defer: false);
+    var ended = app.updateEndedTask!;
+
+    app.OnClientExited(137);
+    foreach (var line in BootstrapperAfterKill) app.OnClientOutput(line);
+    await Settled(ended);
+
+    Assert.That(ended.Task.IsCompletedSuccessfully, Is.True);
+    Assert.That(app.UpdateInstalledBeforeExit, Is.True);
+    Assert.That(signals.Select(s => s.Kind), Is.EqualTo(new[] { "step", "completed" }));
+  }
+
+  [Test]
+  public async Task ASetupStartsTheClientAgainAfterAKillAndCountsTheNextDownloadAsStepTwo()
+  {
+    var (app, signals) = await Updating(defer: true);
+    var ended = app.updateEndedTask!;
+
+    app.OnClientExited(137);
+    foreach (var line in BootstrapperAfterKill) app.OnClientOutput(line);
+    await Settled(ended);
+
+    // The setup reports completion itself once the client it starts again is done
+    Assert.That(app.UpdateInstalledBeforeExit, Is.True);
+    Assert.That(signals.Select(s => s.Kind), Is.EqualTo(new[] { "step" }));
+
+    foreach (var line in SecondDownload) app.OnClientOutput(line);
+    Assert.That(signals.Last(), Is.EqualTo(new Signal("step", 2, 2)));
+  }
+
+  [Test]
+  public async Task AClientThatExitsBeforeItsUpdateIsInstalledFails()
+  {
+    var (app, signals) = await Updating(defer: true);
+    var ended = app.updateEndedTask!;
+
+    app.OnClientExited(137);
+    await Settled(ended);
+
+    Assert.That(ended.Task.IsCanceled, Is.True);
+    Assert.That(app.UpdateInstalledBeforeExit, Is.False);
+    Assert.That(signals.Last().Kind, Is.EqualTo("failed"));
+  }
+}
