@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Playtron.Plugin;
 using Steam.Config;
 using Xdg.Directories;
 
@@ -95,7 +96,7 @@ public class ClientSetupTests
 
   sealed record Signal(string Kind, uint Step = 0, uint Steps = 0, string Error = "");
 
-  static async Task<(SteamClientApp, List<Signal>)> Updating(bool defer)
+  static async Task<(SteamClientApp, List<Signal>)> NewApp(bool defer)
   {
     var tools = Directory.CreateDirectory(Path.Join(BaseDirectory.DataHome, "steambus", "tools")).FullName;
     var store = await DepotConfigStore.CreateAsync([]);
@@ -111,6 +112,12 @@ public class ClientSetupTests
     app.OnDependencyInstallStepChanged = step => signals.Add(new Signal("step", step.step, step.steps));
     app.OnDependencyInstallCompleted = _ => signals.Add(new Signal("completed"));
     app.OnDependencyInstallFailed = failed => signals.Add(new Signal("failed", Error: failed.error));
+    return (app, signals);
+  }
+
+  static async Task<(SteamClientApp, List<Signal>)> Updating(bool defer)
+  {
+    var (app, signals) = await NewApp(defer);
     foreach (var line in FirstDownloadUntilInstalling) app.OnClientOutput(line);
     Assert.That(app.updating, Is.True);
     return (app, signals);
@@ -175,10 +182,86 @@ public class ClientSetupTests
     var (app, signals) = await Updating(defer: true);
     var ended = app.updateEndedTask!;
 
-    app.OnClientOutput("[2026-12-03 10:47:50] Error: Download failed: http error 0 (client-download.steampowered.com/client/steam_client_ubuntu12)");
+    app.OnClientOutput("[2026-12-03 10:47:50] Error: Download failed: http error 503 (client-download.steampowered.com/client/steam_client_ubuntu12)");
     app.OnClientExited(1);
     await Settled(ended);
 
     Assert.That(signals.Last(), Is.EqualTo(new Signal("failed", Error: DbusErrors.DownloadFailed)));
+  }
+
+  // What the bootstrapper printed with the network down (12-03 on a VM), before it exited with code 0
+  static readonly string[] OfflineBootstrapper = [
+    "[2026-12-03 15:58:48] Downloading manifest: https://client-update.steamstatic.com/steam_client_ubuntu12",
+    "[2026-12-03 15:58:49] Download failed: http error 0 (client-update.steamstatic.com/steam_client_ubuntu12)",
+    "[2026-12-03 15:58:49] DownloadManifest - exhausted list of download hosts",
+    "[2026-12-03 15:58:49] Failed to load manifest",
+    "[2026-12-03 15:58:49] Error: Download failed: http error 0",
+    "[2026-12-03 15:58:49] Error: Steam needs to be online to update.         Please confirm your network connection and try again.",
+    "[2026-12-03 15:58:49] Shutdown",
+  ];
+
+  [Test]
+  public async Task AClientThatExitsOfflineBeforeAnyUpdateNeedsANetwork()
+  {
+    var (app, signals) = await NewApp(defer: true);
+    Assert.That(app.ExitError, Is.EqualTo(DbusErrors.DependencyError));
+
+    foreach (var line in OfflineBootstrapper) app.OnClientOutput(line);
+
+    // No update started, so the start itself fails with this error rather than reporting a finished setup
+    Assert.That(app.updating, Is.False);
+    Assert.That(app.ExitError, Is.EqualTo(DbusErrors.NetworkRequired));
+    Assert.That(signals, Is.Empty);
+  }
+
+  [Test]
+  public async Task AnOfflineClientThatExitsDuringItsUpdateNeedsANetwork()
+  {
+    var (app, signals) = await Updating(defer: true);
+    var ended = app.updateEndedTask!;
+
+    foreach (var line in OfflineBootstrapper) app.OnClientOutput(line);
+    app.OnClientExited(0);
+    await Settled(ended);
+
+    Assert.That(signals.Last(), Is.EqualTo(new Signal("failed", Error: DbusErrors.NetworkRequired)));
+  }
+
+  [TestCase("Download failed: http error 0 (client-update.steamstatic.com/steam_client_ubuntu12)", DbusErrors.NetworkRequired)]
+  [TestCase("Error: Steam needs to be online to update.", DbusErrors.NetworkRequired)]
+  [TestCase("Error: Download failed: http error 503", DbusErrors.DownloadFailed)]
+  [TestCase("Download failed: http error 404 (client-update.steamstatic.com/steam_client_ubuntu12)", DbusErrors.DownloadFailed)]
+  [TestCase("Downloading update (3,107 of 504,927 KB)...", null)]
+  public void ReadsTheBootstrappersDownloadErrors(string line, string? error)
+  {
+    Assert.That(SteamClientApp.DownloadErrorOf(line), Is.EqualTo(error));
+  }
+
+  [Test]
+  public void AClientThatExitsBeforeItRunsHasNotStarted()
+  {
+    var processEnd = new TaskCompletionSource().Task;
+    var running = new TaskCompletionSource();
+    running.SetCanceled();
+
+    // Its exit cancels the start's tasks, and can do so before the process is seen to end
+    Assert.That(SteamClientApp.ExitedBeforeStart(running.Task, processEnd, updating: false), Is.True);
+    Assert.That(SteamClientApp.ExitedBeforeStart(processEnd, processEnd, updating: false), Is.True);
+    // An update settles its own exit
+    Assert.That(SteamClientApp.ExitedBeforeStart(running.Task, processEnd, updating: true), Is.False);
+    Assert.That(SteamClientApp.ExitedBeforeStart(Task.CompletedTask, processEnd, updating: false), Is.False);
+  }
+
+  [Test]
+  public void AClientWhoseFilesAreGoneIsNotAnInstalledDependency()
+  {
+    var root = Directory.CreateTempSubdirectory("steambus-root-").FullName;
+    InstalledAppDescription[] recorded = [new() { AppId = SteamClientApp.STEAM_CLIENT_APP_ID.ToString() }, new() { AppId = "228980" }];
+
+    Assert.That(ClientSetup.Present(recorded, root).Select(app => app.AppId), Is.EqualTo(new[] { "228980" }));
+
+    Directory.CreateDirectory(Path.Join(root, "ubuntu12_32"));
+    File.WriteAllText(Path.Join(root, "ubuntu12_32", "steamclient.so"), "");
+    Assert.That(ClientSetup.Present(recorded, root), Is.EqualTo(recorded));
   }
 }
