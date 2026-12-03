@@ -1839,9 +1839,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     // Wait for a UI to call SendTwoFactor() with the code
     Console.WriteLine("Waiting for application to send two-factor code");
     string code = await WaitForTfaCode();
-    Console.WriteLine("TFA code was sent");
-
-    Console.WriteLine($"Sending 2FA code: {code}");
+    Console.WriteLine("Sending the two-factor code to Steam");
 
     // Return the code from this function to continue login flow
     return code;
@@ -1862,9 +1860,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     // Wait for a UI to call SendTwoFactor() with the code
     Console.WriteLine("Waiting for application to send two-factor code");
     string code = await WaitForTfaCode();
-    Console.WriteLine("TFA code was sent");
-
-    Console.WriteLine($"Sending 2FA code: {code}");
+    Console.WriteLine("Sending the two-factor code to Steam");
 
     // Return the code from this function to continue login flow
     return code;
@@ -1899,7 +1895,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
 
     if (tfaCodeTask != null)
     {
-      Console.WriteLine($"Got 2FA code: {code}");
+      Console.WriteLine($"Got 2FA code ({code.Length} chars)");
       tfaCodeTask.TrySetResult(code);
       tfaCodeTask = null;
     }

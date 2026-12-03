@@ -361,7 +361,7 @@ public class SteamSession : IDisposable
             ulong packageToken = PackageTokens.GetValueOrDefault(package.ID);
             if (packageToken > 0)
             {
-              Console.WriteLine("Using package token {0} from package {1} for app {2}", packageToken, package.ID, appId);
+              Console.WriteLine("Using the package token from package {0} for app {1}", package.ID, appId);
               request.AccessToken = packageToken;
               break;
             }
