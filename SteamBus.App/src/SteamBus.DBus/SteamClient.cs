@@ -66,6 +66,11 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   private bool needsDeviceConfirmation = false;
   // Steam session instance
   private SteamSession? session = null;
+  // A client is showing a QR code. Steam runs one sign-in per session, so a password attempt replaces the
+  // QR session, and one that fails or expires brings it back.
+  private bool qrWanted = false;
+  // Tests point sessions at a fake Steam.
+  internal Func<SteamUser.LogOnDetails, string?, SteamSession>? NewSession;
 
   private string authFile = "auth.json";
   private string cacheDir = "cache";
@@ -1211,7 +1216,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   {
     // Create a new Steam session using the given login details and the DBus interface
     // as an authenticator implementation.
-    var session = new SteamSession(login, depotConfigStore, steamGuardData, this);
+    var session = NewSession?.Invoke(login, steamGuardData) ?? new SteamSession(login, depotConfigStore, steamGuardData, this);
     session.isOnline = isOnline;
     session.OnLibraryUpdated = OnLibraryUpdated;
     session.OnAppNewVersionFound = OnAppNewVersionFound;
@@ -1257,6 +1262,10 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       needsDeviceConfirmation = false;
     }
 
+    // The code on screen dies with the QR session; an empty one tells the client to stop showing it
+    if (qrWanted)
+      OnQrCodeUpdated?.Invoke("");
+
     Console.WriteLine($"Logging in for user: {username}");
 
     // Decrypt the password using our private key
@@ -1275,11 +1284,31 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     // Initiate the connection
     Console.WriteLine("Initializing Steam Client connection");
     this.session?.Dispose();
-    this.session = InitSession(login, steamGuardData);
-    await this.session.Login();
+    var passwordSession = this.session = InitSession(login, steamGuardData);
+    await passwordSession.Login();
+
+    if (passwordSession.IsLoggedOn)
+    {
+      qrWanted = false;
+      return;
+    }
+
+    // A wrong password, an expired Steam Guard code or a timeout: the QR code goes back on screen
+    if (qrWanted && ReferenceEquals(this.session, passwordSession) && !passwordSession.IsPendingLogin)
+    {
+      Console.WriteLine("Password sign-in ended without signing in, starting a new QR session");
+      StartQrSession();
+    }
   }
 
   Task IAuthQrFlow.BeginAsync()
+  {
+    qrWanted = true;
+    StartQrSession();
+    return Task.FromResult(0);
+  }
+
+  void StartQrSession()
   {
     Console.WriteLine("Starting new auth session.");
     this.session?.Disconnect();
@@ -1287,15 +1316,29 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     string? steamGuardData = null;
 
     this.session?.Dispose();
-    this.session = InitSession(login, steamGuardData);
-    this.session.OnNewQrCode = OnQrCodeUpdated;
+    var qrSession = this.session = InitSession(login, steamGuardData);
+    // A replaced session's late codes would put a dead QR code back on screen
+    qrSession.OnNewQrCode = code =>
+    {
+      if (ReferenceEquals(this.session, qrSession))
+        OnQrCodeUpdated?.Invoke(code);
+    };
+    qrSession.OnQrSignInExpired = () =>
+    {
+      if (!qrWanted || !ReferenceEquals(this.session, qrSession))
+        return;
+      Console.WriteLine("QR code expired, starting a new QR session");
+      OnQrCodeUpdated?.Invoke("");
+      // Runs on the expired session's callback thread, which disposing it waits for
+      Task.Run(StartQrSession);
+    };
     Console.WriteLine("Connecting to Steam...");
-    Task.Run(this.session.Login);
-    return Task.FromResult(0);
+    Task.Run(qrSession.Login);
   }
 
   Task IAuthQrFlow.CancelAsync()
   {
+    qrWanted = false;
     if (this.session is not null && this.session.GetLogonDetails().Username is null)
     {
       this.session.Disconnect();
@@ -1550,6 +1593,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     var key = SHA256.HashData(Encoding.UTF8.GetBytes(authSession.accountName!.ToLower()));
 
     object user = authSession.accountName!;
+    qrWanted = false;
     needsDeviceConfirmation = false;
     tfaCodeTask = null;
     OnUserPropsChanged?.Invoke(new PropertyChanges([new KeyValuePair<string, object>("Identifier", user), new KeyValuePair<string, object>("Status", 2)], ["Avatar", "Username"]));
