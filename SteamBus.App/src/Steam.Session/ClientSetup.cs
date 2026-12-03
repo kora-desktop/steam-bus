@@ -10,7 +10,9 @@ public enum ClientSetupNeed
     Updating,
     // A running client keeps itself up to date, stopping it would only cost a restart
     ClientRunning,
-    // The installed client was found up to date a short while ago
+    // Valve's update hosts have no newer client than the installed one
+    UpToDate,
+    // No update host answered, and the installed client was found up to date a short while ago
     RecentlyChecked,
     // Start the client, which installs or updates itself
     Run,
@@ -21,13 +23,23 @@ public static class ClientSetup
     // As long as a sign-in's client sync is skipped after the last one
     public static readonly TimeSpan CHECK_VALID_FOR = TimeSpan.FromHours(6);
 
-    // Starting the client takes it down and up again, about 40 s, so it is only done when it can change something
-    public static ClientSetupNeed Need(bool setupRunning, bool updating, bool clientRunning, bool installed, DateTime? lastChecked, DateTime now)
+    // What leaves the client alone before its version is asked for
+    public static ClientSetupNeed? Busy(bool setupRunning, bool updating, bool clientRunning)
     {
         if (setupRunning) return ClientSetupNeed.AlreadyRunning;
         if (updating) return ClientSetupNeed.Updating;
         if (clientRunning) return ClientSetupNeed.ClientRunning;
-        if (installed && lastChecked is DateTime checkedAt && checkedAt <= now && now - checkedAt < CHECK_VALID_FOR)
+        return null;
+    }
+
+    // Starting the client takes it down and up again, about 40 s, so it is only done when it can change something
+    public static ClientSetupNeed Need(bool setupRunning, bool updating, bool clientRunning, bool installed, ClientVersionState version, DateTime? lastChecked, DateTime now)
+    {
+        if (Busy(setupRunning, updating, clientRunning) is ClientSetupNeed busy) return busy;
+        if (!installed) return ClientSetupNeed.Run;
+        if (version == ClientVersionState.UpToDate) return ClientSetupNeed.UpToDate;
+        if (version == ClientVersionState.Outdated) return ClientSetupNeed.Run;
+        if (lastChecked is DateTime checkedAt && checkedAt <= now && now - checkedAt < CHECK_VALID_FOR)
             return ClientSetupNeed.RecentlyChecked;
         return ClientSetupNeed.Run;
     }

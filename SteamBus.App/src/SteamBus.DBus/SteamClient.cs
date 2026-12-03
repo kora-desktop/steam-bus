@@ -331,35 +331,69 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   {
     lock (clientSetupLock)
     {
-      var stamp = ClientSetup.CheckedStampPath();
-      var need = ClientSetup.Need(
-        clientSetup is { IsCompleted: false },
-        steamClientApp.updating,
-        steamClientApp.running,
-        ClientSetup.IsInstalled(SteamConfig.GetConfigDirectory()),
-        ClientSetup.LastChecked(stamp),
-        DateTime.UtcNow);
-
-      switch (need)
+      var need = ClientSetup.Busy(clientSetup is { IsCompleted: false }, steamClientApp.updating, steamClientApp.running);
+      if (need is ClientSetupNeed busy)
       {
-        case ClientSetupNeed.AlreadyRunning:
-        case ClientSetupNeed.Updating:
-          Console.WriteLine("Steam client setup is already under way");
-          return Task.CompletedTask;
-        case ClientSetupNeed.ClientRunning:
-        case ClientSetupNeed.RecentlyChecked:
-          Console.WriteLine(need == ClientSetupNeed.ClientRunning
-            ? "Steam client is running and keeps itself up to date, not starting it again"
-            : "Steam client was found up to date less than 6 hours ago, not starting it again");
-          OnDependencyInstallCompleted?.Invoke(SteamClientApp.STEAM_CLIENT_APP_ID.ToString());
-          return Task.CompletedTask;
+        if (!SkipClientSetup(busy)) Console.WriteLine("Steam client setup is already under way");
+        return Task.CompletedTask;
       }
 
-      steamClientApp.OnUpdateStarted();
-      clientSetup = Task.Run(() => SetUpClient(stamp));
+      // Counts as a running setup while the client's version is asked for, so a second request waits for it
+      clientSetup = Task.Run(() => CheckAndSetUpClient());
     }
 
     return Task.CompletedTask;
+  }
+
+  // Reports a setup that has nothing to do as finished, false when another setup reports its own end
+  bool SkipClientSetup(ClientSetupNeed need)
+  {
+    var reason = need switch
+    {
+      ClientSetupNeed.ClientRunning => "Steam client is running and keeps itself up to date",
+      ClientSetupNeed.UpToDate => "Steam client is up to date",
+      ClientSetupNeed.RecentlyChecked => "Steam client version could not be checked, and it was found up to date less than 6 hours ago",
+      _ => null,
+    };
+    if (reason == null) return false;
+
+    Console.WriteLine($"{reason}, not starting it");
+    OnDependencyInstallCompleted?.Invoke(SteamClientApp.STEAM_CLIENT_APP_ID.ToString());
+    return true;
+  }
+
+  // Compares the installed client with the latest one on Valve's update hosts, and only starts it when it is
+  // missing or outdated. When no host answers, a check less than 6 hours old stands in.
+  async Task CheckAndSetUpClient()
+  {
+    var stamp = ClientSetup.CheckedStampPath();
+    var root = SteamConfig.GetConfigDirectory();
+    var installed = ClientSetup.IsInstalled(root);
+    var version = ClientVersionState.Unknown;
+    try
+    {
+      if (installed) version = await ClientVersionCheck.CheckAsync(root);
+    }
+    catch (Exception e)
+    {
+      Console.Error.WriteLine($"Could not check the Steam client version: {e}");
+    }
+
+    ClientSetupNeed need;
+    lock (clientSetupLock)
+    {
+      need = ClientSetup.Need(false, steamClientApp.updating, steamClientApp.running, installed, version, ClientSetup.LastChecked(stamp), DateTime.UtcNow);
+      if (need == ClientSetupNeed.Run) steamClientApp.OnUpdateStarted();
+    }
+
+    if (need == ClientSetupNeed.UpToDate) ClientSetup.MarkChecked(stamp, DateTime.UtcNow);
+    if (need != ClientSetupNeed.Run)
+    {
+      SkipClientSetup(need);
+      return;
+    }
+
+    await SetUpClient(stamp);
   }
 
   // Starts the client until it has installed or updated itself. A client that exits once its update is

@@ -39,22 +39,22 @@ public class ClientSetupTests
   [Test]
   public void AnOpenWithAnUpToDateClientDoesNotStartIt()
   {
-    Assert.That(ClientSetup.Need(false, false, false, true, Now.AddHours(-1), Now), Is.EqualTo(ClientSetupNeed.RecentlyChecked));
+    Assert.That(ClientSetup.Need(false, false, false, true, ClientVersionState.Unknown, Now.AddHours(-1), Now), Is.EqualTo(ClientSetupNeed.RecentlyChecked));
   }
 
   [Test]
   public void AnOpenWithARunningClientLeavesItRunning()
   {
-    Assert.That(ClientSetup.Need(false, false, true, true, null, Now), Is.EqualTo(ClientSetupNeed.ClientRunning));
+    Assert.That(ClientSetup.Need(false, false, true, true, ClientVersionState.Unknown, null, Now), Is.EqualTo(ClientSetupNeed.ClientRunning));
   }
 
   [Test]
   public void AnOpenWithNoClientRunsSetupOnce()
   {
-    Assert.That(ClientSetup.Need(false, false, false, false, null, Now), Is.EqualTo(ClientSetupNeed.Run));
+    Assert.That(ClientSetup.Need(false, false, false, false, ClientVersionState.Unknown, null, Now), Is.EqualTo(ClientSetupNeed.Run));
     // Opening the page again while that setup runs does not start another
-    Assert.That(ClientSetup.Need(true, true, true, false, null, Now), Is.EqualTo(ClientSetupNeed.AlreadyRunning));
-    Assert.That(ClientSetup.Need(false, true, true, false, null, Now), Is.EqualTo(ClientSetupNeed.Updating));
+    Assert.That(ClientSetup.Need(true, true, true, false, ClientVersionState.Unknown, null, Now), Is.EqualTo(ClientSetupNeed.AlreadyRunning));
+    Assert.That(ClientSetup.Need(false, true, true, false, ClientVersionState.Unknown, null, Now), Is.EqualTo(ClientSetupNeed.Updating));
   }
 
   [TestCase(-7.0, true, ClientSetupNeed.Run)]
@@ -63,7 +63,7 @@ public class ClientSetupTests
   [TestCase(-5.9, true, ClientSetupNeed.RecentlyChecked)]
   public void OnlyARecentCheckOfAnInstalledClientCounts(double hoursAgo, bool installed, ClientSetupNeed need)
   {
-    Assert.That(ClientSetup.Need(false, false, false, installed, Now.AddHours(hoursAgo), Now), Is.EqualTo(need));
+    Assert.That(ClientSetup.Need(false, false, false, installed, ClientVersionState.Unknown, Now.AddHours(hoursAgo), Now), Is.EqualTo(need));
   }
 
   [Test]
