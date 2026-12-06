@@ -24,6 +24,8 @@ jobs:
   release:
     name: 🎉 Release
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.released.outputs.version }}
 
     steps:
       - name: Checkout
@@ -69,10 +71,9 @@ jobs:
       # The version to upload: the one asked for, or the one this run released (semantic-release
       # writes .version.txt only when it publishes). A run that released nothing has neither.
       - name: Find the version to upload
-        id: upload
+        id: released
         env:
           REQUESTED: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           version=$REQUESTED
           if [ -n "$version" ] && ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -83,18 +84,37 @@ jobs:
           fi
           if [ -z "$version" ]; then
             echo "No release was made, nothing to upload"
-          elif [ -n "$REQUESTED" ]; then
-            # The released files, so S3 holds the bytes users already download.
-            gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern 'SteamBus-*.rpm' \
-              || { echo "No release v$version with RPM assets in $GITHUB_REPOSITORY"; exit 1; }
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # The only step that sees the AWS secrets.
-      - name: Upload the RPMs to the package repository
-        if: ${{ steps.upload.outputs.version != '' }}
+  # A fresh runner that never ran the npm install or the Docker builds: the AWS secrets
+  # exist only here. It uploads the files semantic-release attached to the GitHub release,
+  # so S3 holds the bytes users download.
+  upload:
+    name: 📦 Upload the RPMs
+    needs: release
+    if: ${{ needs.release.outputs.version != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the released RPMs
         env:
-          VERSION: ${{ steps.upload.outputs.version }}
+          VERSION: ${{ needs.release.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern 'SteamBus-*.rpm' \
+            || { echo "No release v$VERSION with RPM assets in $GITHUB_REPOSITORY"; exit 1; }
+
+      - name: Upload the RPMs to the package repository
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
