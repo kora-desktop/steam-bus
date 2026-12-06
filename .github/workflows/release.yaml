@@ -6,6 +6,11 @@ permissions: write-all
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: Upload this existing release (e.g. 2.0.6) to the package repository, without making or building a release
+        type: string
+        default: ""
   push:
     branches:
       - main
@@ -25,14 +30,17 @@ jobs:
         uses: actions/checkout@v3
 
       - name: Setup Node.js
+        if: ${{ inputs.version == '' }}
         uses: actions/setup-node@v1
         with:
           node-version: "20"
 
       - name: Install Dependencies
+        if: ${{ inputs.version == '' }}
         run: npm install @semantic-release/exec @google/semantic-release-replace-plugin @semantic-release/git
 
       - name: Import GPG key
+        if: ${{ inputs.version == '' }}
         uses: crazy-max/ghaction-import-gpg@v6
         id: gpg
         with:
@@ -44,7 +52,9 @@ jobs:
           git_tag_gpgsign: true
 
       - uses: kora-desktop/ci-actions/retry-notes-push@v1
+        if: ${{ inputs.version == '' }}
       - name: Release
+        if: ${{ inputs.version == '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GIT_AUTHOR_NAME: ${{ steps.gpg.outputs.name}}
@@ -55,3 +65,37 @@ jobs:
           # for tag signing.
           EDITOR: "echo 'Created-by: semantic-release' > $1"
         run: make sem-release
+
+      # The version to upload: the one asked for, or the one this run released (semantic-release
+      # writes .version.txt only when it publishes). A run that released nothing has neither.
+      - name: Find the version to upload
+        id: upload
+        env:
+          REQUESTED: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$REQUESTED
+          if [ -n "$version" ] && ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "'$version' is not a version like 2.0.6"; exit 1
+          fi
+          if [ -z "$version" ] && [ -f .version.txt ]; then
+            version=$(cat .version.txt)
+          fi
+          if [ -z "$version" ]; then
+            echo "No release was made, nothing to upload"
+          elif [ -n "$REQUESTED" ]; then
+            # The released files, so S3 holds the bytes users already download.
+            gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern 'SteamBus-*.rpm' \
+              || { echo "No release v$version with RPM assets in $GITHUB_REPOSITORY"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # The only step that sees the AWS secrets.
+      - name: Upload the RPMs to the package repository
+        if: ${{ steps.upload.outputs.version != '' }}
+        env:
+          VERSION: ${{ steps.upload.outputs.version }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
+        run: ci/upload-rpm.sh "$VERSION"
