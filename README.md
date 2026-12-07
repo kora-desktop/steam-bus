@@ -40,6 +40,10 @@ busctl --user call inc.kora.SteamBus \
   Install "ssa{sv}" "<appId>" "/dev/sda1" 2 'os' s windows 'language' s english
 ```
 
+## Releasing
+
+A push to `main` runs semantic-release, which builds the RPMs and attaches them to the GitHub release. The same workflow then uploads them to the package repository GameOS images read, unless that version is already there (`ci/upload-rpm.sh`). To publish a version that is already released, or to finish a failed upload, run the Release workflow by hand with `version` set, for example `2.0.6`. That run makes no release and no build: it uploads the RPMs of that GitHub release. GameOS's `repo:update` rebuilds the repository index.
+
 ## Attributions
 
 - [SteamKit2](https://github.com/SteamRE/SteamKit) is licensed under the [LGPL v2.1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.en.html)
