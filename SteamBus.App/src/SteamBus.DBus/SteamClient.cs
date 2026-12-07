@@ -102,6 +102,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   public event Action<ProviderItem[]>? OnLibraryUpdated;
   public event Action<CloudSyncProgress>? OnCloudSaveSyncProgressed;
   public event Action<CloudSyncFailure>? OnCloudSyncFailed;
+  private readonly SaveBackup saveBackup = new(SaveBackup.DefaultRoot());
 
   private SteamClientApp steamClientApp;
   // Starts of the client one setup makes before it gives up on a client that keeps exiting mid-update
@@ -1186,6 +1187,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       }
 
       var logonDetails = session!.GetLogonDetails();
+      if (!wantsOfflineMode && !steamClientApp.running) await BackUpSavesBeforeClientStart();
       await steamClientApp.Start(logonDetails.AccountID, appIdString, logonDetails.Username!, wantsOfflineMode);
     }
     catch (DBusException exception)
@@ -1699,6 +1701,42 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     });
   }
 
+  // A signed-in client may sync any game's saves down from the cloud without asking, so copy what is on disk first
+  async Task BackUpSavesBeforeClientStart()
+  {
+    var steamId = session?.SteamUser?.SteamID;
+    if (session == null || steamId == null) return;
+
+    InstalledAppDescription[] installedApps;
+    try
+    {
+      installedApps = depotConfigStore.GetInstalledAppInfo();
+    }
+    catch (Exception exception)
+    {
+      Console.Error.WriteLine($"SAVE BACKUP FAILED before the Steam client start, unable to list installed games: {exception}");
+      return;
+    }
+
+    foreach (var installed in installedApps)
+    {
+      if (!uint.TryParse(installed.AppId, out var appId)) continue;
+      try
+      {
+        await session.RequestAppInfo(appId);
+        if (!session.AppInfo.TryGetValue(appId, out var appInfo) || appInfo == null) continue;
+
+        var paths = SavePaths.InProtonPrefix(SavePaths.Resolve(appId, appInfo, installed.Os, steamId, installed.InstalledPath), appId, installed.InstalledPath);
+        var files = Steam.Cloud.SteamCloud.MapFilePaths(paths).Values.Select(file => new SaveFile(file.GetRemotePath(), file.FilePath));
+        saveBackup.Backup(steamId.AccountID, appId, "client-start", files);
+      }
+      catch (Exception exception)
+      {
+        Console.Error.WriteLine($"SAVE BACKUP FAILED for app {appId} before the Steam client start, continuing without one: {exception}");
+      }
+    }
+  }
+
   async Task LaunchSteamClientToSyncTokens(SteamUser.LogOnDetails loginDetails)
   {
     var isLoggedOn = session?.IsLoggedOn ?? false;
@@ -1715,6 +1753,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
 
     try
     {
+      await BackUpSavesBeforeClientStart();
       await steamClientApp.Start(loginDetails.AccountID, "", loginDetails.Username, false);
     }
     catch (Exception exception)
@@ -1950,137 +1989,9 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       return [];
     }
     var installedInfo = depotConfigStore.GetInstalledAppInfo(appId);
-    List<CloudPathObject> results = [];
-    List<KeyValue> overrides = [];
-    var ufs = appInfo["ufs"];
-
-    if (ufs.Children.Count == 0 || ufs["maxnumfiles"].AsInteger() == 0)
-    {
-      Console.WriteLine("Steam Cloud is not configured for this game.");
-      return [];
-    }
-
-    // Get overrides that match this platform
-    foreach (var rootoverride in ufs["rootoverrides"].Children)
-    {
-      var os = rootoverride["os"].AsString()?.ToLower();
-      if (os != platform) continue;
-      overrides.Add(rootoverride);
-    }
-
-    var savefiles = ufs["savefiles"].Children;
-    // Unsure if usage of remote directory is bound to the number of savefiles or even its existance.
-    var defaultPath = RemoteCache.GetRemoteSavePath(this.session!.SteamUser!.SteamID!.AccountID, appId);
-
-    results.Add(new CloudPathObject { alias = "", path = defaultPath, recursive = true, pattern = "*", platforms = [] });
-
-
-    foreach (var location in savefiles)
-    {
-      List<string> platforms = [];
-      if (location["platforms"].Children.Count != 0)
-      {
-        var matched = false;
-        foreach (var locPlatform in location["platforms"].Children)
-        {
-          var platformToCheck = locPlatform.AsString()?.ToLower() ?? "";
-          if (platformToCheck != "all") platforms.Add(platformToCheck);
-          if (!matched) matched = platformToCheck == "all" || platformToCheck == platform;
-        }
-        if (!matched) continue;
-      }
-      var root = location["root"].AsString()!;
-      var path = location["path"].AsString()!;
-      // Remove . characters from the path
-      path = string.Join('/', path.Split(['/', '\\']).Where(path => path.Length != 1 || path[0] != '.'));
-      var pattern = location["pattern"].AsString()!;
-      var recursive = location["recursive"].AsBoolean(defaultValue: false);
-      path = path.Replace("{64BitSteamID}", this.session.SteamUser.SteamID.ConvertToUInt64().ToString(), StringComparison.CurrentCultureIgnoreCase);
-      path = path.Replace("{Steam3AccountID}", this.session.SteamUser.SteamID.AccountID.ToString(), StringComparison.CurrentCultureIgnoreCase);
-
-      if (root == "gameinstall")
-      {
-        root = "GameInstall"; // The GameInstall is used for downloads, not sure if steam has distinction betweeen lower and PascalCase, I don't want to find out about that the hard way
-      }
-      var alias = $"%{root}%{path}";
-
-      // Apply overrides
-      foreach (var rootoverride in overrides)
-      {
-        if (rootoverride["root"].AsString() != root) continue;
-        root = rootoverride["useinstead"].AsString();
-        var addpath = rootoverride["addpath"].AsString();
-        if (addpath != null)
-        {
-          path = addpath + path;
-        }
-        var transforms = rootoverride["pathtransforms"];
-        foreach (var transform in transforms.Children)
-        {
-          var find = transform["find"].AsString();
-          var replace = transform["replace"].AsString();
-          if (find != null && replace != null)
-          {
-            path.Replace(find, replace, StringComparison.CurrentCultureIgnoreCase);
-          }
-        }
-      }
-
-      var mappedroot = root;
-
-      var home = Environment.GetEnvironmentVariable("HOME") ?? "~";
-      switch (root)
-      {
-        case "GameInstall":
-          mappedroot = "{INSTALL}";
-          if (installedInfo != null)
-          {
-            mappedroot = installedInfo.Value.Info.InstalledPath;
-          }
-          break;
-        case "WinMyDocuments":
-          mappedroot = "C:/Users/{USER}/Documents";
-          break;
-        case "WinAppDataLocal":
-          mappedroot = "C:/Users/{USER}/AppData/Local";
-          break;
-        case "WinAppDataLocalLow":
-          mappedroot = "C:/Users/{USER}/AppData/LocalLow";
-          break;
-        case "WinAppDataRoaming":
-          mappedroot = "C:/Users/{USER}/AppData/Roaming";
-          break;
-        case "WinSavedGames":
-          mappedroot = "C:/Users/{USER}/Saved Games";
-          break;
-        case "MacHome":
-        case "LinuxHome":
-          mappedroot = home;
-          break;
-        case "MacAppSupport":
-          mappedroot = System.IO.Path.Join(home, "Library/Application Support");
-          break;
-        case "MacDocuments":
-          mappedroot = System.IO.Path.Join(home, "Documents");
-          break;
-        case "MacCaches":
-          mappedroot = System.IO.Path.Join(home, "Library/Caches");
-          break;
-        case "LinuxXdgDataHome":
-          var xdgData = Environment.GetEnvironmentVariable("XDG_DATA_HOME") ?? System.IO.Path.Join(home, ".local/share");
-          mappedroot = xdgData;
-          break;
-        case "LinuxXdgConfigHome":
-          var xdgConfig = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME") ?? System.IO.Path.Join(home, ".config");
-          mappedroot = xdgConfig;
-          break;
-        default:
-          throw new Exception($"Unknown root name {root}");
-      }
-      var newPath = System.IO.Path.Join(mappedroot, path);
-      results.Add(new CloudPathObject { alias = alias, path = newPath, recursive = recursive, pattern = pattern, platforms = [.. platforms] });
-    }
-    return [.. results];
+    var results = SavePaths.Resolve(appId, appInfo, platform, this.session!.SteamUser!.SteamID!, installedInfo?.Info.InstalledPath);
+    if (results.Length == 0) Console.WriteLine("Steam Cloud is not configured for this game.");
+    return results;
   }
 
   Task<IDisposable> ICloudSaveProvider.WatchCloudSaveSyncProgressedAsync(Action<CloudSyncProgress> reply)
@@ -2192,29 +2103,10 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     SemaphoreSlim semaphore = new(4);
     uint totalSize = 0;
     uint downloaded = 0;
-    foreach (var downloadFile in filesToDownload)
+    var targets = CloudUtils.PrepareDownload(this.session.SteamUser.SteamID.AccountID, appidParsed, filesToDownload, paths, saveBackup);
+    foreach (var (downloadFile, fspath) in targets)
     {
       totalSize += downloadFile.Size;
-      var fspath = downloadFile.GetRemotePath();
-      // Map the path to file system
-      foreach (var location in paths)
-      {
-        // If there is no variable, we want a default location
-        if (location.alias.Length == 0)
-        {
-          if (fspath[0] != '%')
-          {
-            fspath = System.IO.Path.Join(location.path, fspath);
-          }
-          continue;
-        }
-        var newpath = fspath.Replace(location.alias, location.path, StringComparison.CurrentCultureIgnoreCase);
-        if (newpath != fspath)
-        {
-          fspath = newpath;
-          break;
-        }
-      }
       downloadTasks.Add(CloudUtils.DownloadFileAsync(appidParsed, downloadFile, fspath, semaphore, httpClient, this.session.steamCloud));
     }
     string? currentError = null;
