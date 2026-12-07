@@ -85,9 +85,10 @@ public class SteamClientApp
         this.steamuiLogs = new SteamuiLogs(SteamuiLogs.DefaultPath());
     }
 
-    private static string GetManifestDirectory()
+    // The client's install directory in the tools store, which loads the record kept beside "common" and needs that directory to exist
+    internal static string GetManifestDirectory()
     {
-        return $"{BaseDirectory.DataHome}/steambus/tools/steam";
+        return $"{BaseDirectory.DataHome}/steambus/tools/common/steam";
     }
 
     // Only printed once a logged in client shows its UI

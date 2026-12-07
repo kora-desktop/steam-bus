@@ -49,11 +49,50 @@ public static class ClientSetup
     public static bool IsInstalled(string steamRoot) =>
         new[] { "ubuntu12_32", "ubuntu12_64", "linux64" }.Any(dir => File.Exists(Path.Join(steamRoot, dir, "steamclient.so")));
 
-    // The client's install record outlives its files, e.g. a deleted Steam folder, which only a new setup puts back
-    public static InstalledAppDescription[] Present(InstalledAppDescription[] dependencies, string steamRoot) =>
-        IsInstalled(steamRoot)
-            ? dependencies
-            : dependencies.Where(dependency => dependency.AppId != SteamClientApp.STEAM_CLIENT_APP_ID.ToString()).ToArray();
+    // The client's files are what make it installed: its record is only kept in step by an update, and devices that
+    // set up Steam before had it written where the store never loaded it. Without a record the version comes from
+    // the manifest the bootstrapper installed from. Files gone, e.g. a deleted Steam folder, only a new setup puts back.
+    public static InstalledAppDescription[] Present(InstalledAppDescription[] dependencies, string steamRoot)
+    {
+        var clientId = SteamClientApp.STEAM_CLIENT_APP_ID.ToString();
+        if (!IsInstalled(steamRoot))
+            return dependencies.Where(dependency => dependency.AppId != clientId).ToArray();
+        if (dependencies.Any(dependency => dependency.AppId == clientId))
+            return dependencies;
+
+        var installed = ClientVersionCheck.Installed(steamRoot);
+        var version = installed?.Version.ToString() ?? "";
+        // Playserve reads a size of 0 as a download in progress, and drops a record whose folder is missing
+        var size = Math.Max(1, installed is { } manifest ? ClientVersionCheck.PackageSize(steamRoot, manifest.Name) : 0);
+        return [.. dependencies, new InstalledAppDescription
+        {
+            AppId = clientId,
+            InstalledPath = ToolsFolder(),
+            DownloadedBytes = size,
+            TotalDownloadSize = size,
+            DiskSize = size,
+            Version = version,
+            LatestVersion = version,
+            Os = "linux",
+            Language = "english",
+            DisabledDlc = [],
+        }];
+    }
+
+    // SteamBus's own folder for the client, never Steam's: removing a tool removes its folder
+    static string ToolsFolder()
+    {
+        var folder = SteamClientApp.GetManifestDirectory();
+        try
+        {
+            Directory.CreateDirectory(folder);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Could not create {folder}: {e.Message}");
+        }
+        return folder;
+    }
 
     public static string CheckedStampPath() =>
         Path.Join(BaseDirectory.DataHome, "steambus", "tools", "steam", "last-check");

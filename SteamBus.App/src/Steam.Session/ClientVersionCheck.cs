@@ -83,6 +83,21 @@ public static class ClientVersionCheck
         }
     }
 
+    // What the installed client's packages weigh, from the sizes its manifest lists: 0 when it lists none
+    public static ulong PackageSize(string steamRoot, string manifestName)
+    {
+        try
+        {
+            var root = KeyValue.LoadFromString(File.ReadAllText(Path.Join(steamRoot, "package", $"{manifestName}.manifest")));
+            return root?.Children.Aggregate(0UL, (total, package) =>
+                ulong.TryParse(package["size"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var size) ? total + size : total) ?? 0;
+        }
+        catch (Exception)
+        {
+            return 0;
+        }
+    }
+
     public static Task<ClientVersionState> CheckAsync(string steamRoot) => CheckAsync(steamRoot, HOSTS, TIMEOUT);
 
     public static async Task<ClientVersionState> CheckAsync(string steamRoot, IReadOnlyList<Uri> hosts, TimeSpan timeout)
