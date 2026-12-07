@@ -97,9 +97,13 @@ public class SteamClientApp
     public static bool IsClientStartedLine(string line) =>
         IsClientUiLine(line) || line.Contains("Starting steamwebhelper");
 
-    // Also printed on a headless display with no account logged in (fresh install)
+    // Also printed on a headless display with no account logged in. Clients before Nov 2026 print the launcher
+    // service line, the 64-bit client of Nov 13 2026 does not: it prints that its web helper and system query run.
     public static bool IsClientRunningLine(string line) =>
-        IsClientStartedLine(line) || line.Contains("steam-runtime-launcher-service is running");
+        IsClientStartedLine(line)
+        || line.Contains("steam-runtime-launcher-service is running")
+        || line.Contains("appid(cefwebhelper)")
+        || line.Contains("Running query: 1 - GpuTopology");
 
     // Printed by the bootstrapper right before it restarts the updated client
     public static bool IsUpdateInstalledLine(string line) =>

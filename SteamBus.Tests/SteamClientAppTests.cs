@@ -69,4 +69,49 @@ public class SteamClientAppTests
   {
     Assert.That(SteamClientApp.IsUpdateInstalledLine(line), Is.EqualTo(expected));
   }
+
+  // Output of the 64-bit client of Nov 13 2026 (1794536281) on a headless display with no account logged in, trimmed
+  static readonly string[] NoAccountClientLines = [
+    "steam.sh[11245]: Starting SteamRT3 Steam",
+    "[2026-12-07 14:15:59] Startup - updater built Nov 13 2026 02:01:47",
+    "12/07 14:15:59 Init: Installing breakpad exception handler for appid(steam)/version(1794536281)/tid(11284)",
+    "[2026-12-07 14:15:59] Verifying installation...",
+    "[2026-12-07 14:15:59] Verification complete",
+    "[2026-12-07 14:15:59] No more messages are expected - exiting",
+    "XOpenIM() failed, LANG = C",
+    "12/07 14:15:59 Init: Installing breakpad exception handler for appid(steamsysinfo)/version(1794536281)/tid(11661)",
+    "Running query: 1 - GpuTopology",
+    "Exit code: 0",
+    "[1207/141600.106494:ERROR:context.cc(107)] The browser_subprocess_path directory (./steamwebhelper) is not an absolute path. Defaulting to empty.",
+    "12/07 14:16:00 Init: Installing breakpad exception handler for appid(cefwebhelper)/version(1794536281)/tid(11773)",
+    "[1207/141603.240612:ERROR:atom_cache.cc(229)] Add STEAM_GAME to kAtomsToCache",
+    "[2026-12-07 14:18:00] Background update loop checking for update. . .",
+  ];
+
+  [Test]
+  public void ClientOfNovember2026WithNoAccountIsRunningOnceItsSystemQueryAndWebHelperRun()
+  {
+    var first = Array.FindIndex(NoAccountClientLines, SteamClientApp.IsClientRunningLine);
+    Assert.That(NoAccountClientLines[first], Does.Contain("Running query: 1 - GpuTopology"));
+    Assert.That(first, Is.GreaterThan(Array.FindIndex(NoAccountClientLines, l => l.Contains("Verification complete"))),
+      "the bootstrapper's own lines say nothing about the client running");
+    Assert.That(NoAccountClientLines.Any(SteamClientApp.IsClientStartedLine), Is.False,
+      "it never prints a UI line, so a start that waits for the UI would never end");
+  }
+
+  [TestCase("12/07 14:16:00 Init: Installing breakpad exception handler for appid(cefwebhelper)/version(1794536281)/tid(11773)")]
+  [TestCase("Running query: 1 - GpuTopology")]
+  public void RecognisesLinesTheClientOfNovember2026Prints(string line)
+  {
+    Assert.That(SteamClientApp.IsClientRunningLine(line), Is.True);
+  }
+
+  [TestCase("12/07 14:15:59 Init: Installing breakpad exception handler for appid(steam)/version(1794536281)/tid(11284)")]
+  [TestCase("12/07 14:15:59 Init: Installing breakpad exception handler for appid(steam)/version(0)/tid(11297)")]
+  [TestCase("[2026-12-07 14:37:41] Checking for update on startup")]
+  [TestCase("[2026-12-07 14:37:41] Download skipped: /steam_client_steamrt64 version 1794536281, installed version 1794536281, existing pending version 0")]
+  public void IgnoresTheBootstrappersLinesOfNovember2026(string line)
+  {
+    Assert.That(SteamClientApp.IsClientRunningLine(line), Is.False);
+  }
 }
