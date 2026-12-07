@@ -116,7 +116,6 @@ public class CloudUtils
                     return Task.CompletedTask;
                 }, fspath, maxRetries: 8, delayMilliseconds: 50);
 
-                semaphore.Release();
                 return (file, null);
             }
             var request = new HttpRequestMessage(HttpMethod.Get, url);

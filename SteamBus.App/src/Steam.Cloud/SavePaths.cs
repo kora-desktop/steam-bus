@@ -75,9 +75,10 @@ public static class SavePaths
         {
           var find = transform["find"].AsString();
           var replace = transform["replace"].AsString();
-          if (find != null && replace != null)
+          if (!string.IsNullOrEmpty(find) && replace != null)
           {
-            path.Replace(find, replace, StringComparison.CurrentCultureIgnoreCase);
+            // The path is kept with / separators above, so a find or replace written with \ is read the same way.
+            path = path.Replace(find.Replace('\\', '/'), replace.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase);
           }
         }
       }
