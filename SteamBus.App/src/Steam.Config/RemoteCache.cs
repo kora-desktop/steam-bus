@@ -8,7 +8,7 @@ namespace Steam.Config;
 "1863080"
 {
 	"ChangeNumber"		"2"
-	"ostype"		"-203"
+	"OSType"		"-203"
 	"Raffa/BeatInvaders/savegames/slot_0/savegame.bin"
 	{
 		"root"		"4"
@@ -25,7 +25,7 @@ namespace Steam.Config;
 
 FORMAT:
 	ChangeNumber - identifier of the cloud state
-	ostype - 0 for windows, -203 for linux
+	OSType - 0 for windows, -203 for linux (EOSType)
 	..other keys - relative path to the file
 		root - ERemoteStorageFileRoot
 		syncstate - possibly ERemoteStorageSyncState, every entry I see has it set to 1
@@ -120,16 +120,21 @@ public class RemoteCache
 		return result;
 	}
 
-	public void UpdateLocalCache(ulong changeNumber, string osType, RemoteCacheFile[] files)
+	// Steam's client writes its own OS type here; older SteamBus builds wrote -1.
+	public const string LinuxOsType = "-203";
+
+	// The client's layout: "ChangeNumber", "OSType", then one block per file.
+	public void Replace(ulong? changeNumber, IEnumerable<RemoteCacheFile> files)
 	{
-		KeyValue newPair = new(this.appid.ToString());
-		newPair["ChangeNumber"] = new KeyValue("ChangeNumber", changeNumber.ToString());
-		newPair["ostype"] = new KeyValue("ostype", osType);
+		var osType = this.data.Children.FirstOrDefault(child => string.Equals(child.Name, "OSType", StringComparison.OrdinalIgnoreCase))?.Value;
+		KeyValue next = new(this.appid.ToString());
+		if (changeNumber != null) next.Children.Add(new KeyValue("ChangeNumber", changeNumber.ToString()));
+		next.Children.Add(new KeyValue("OSType", string.IsNullOrEmpty(osType) || osType == "-1" ? LinuxOsType : osType));
 		foreach (var file in files)
 		{
-			newPair.Children.Add(file.GetKeyValue());
+			next.Children.Add(file.GetKeyValue());
 		}
-		data = newPair;
+		data = next;
 	}
 
 	public void Save()
