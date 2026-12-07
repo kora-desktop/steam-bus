@@ -86,4 +86,31 @@ public class ClientStartTests
       await app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(10));
     }
   }
+
+  [TestCase(false, false)]
+  [TestCase(true, true)]
+  [Timeout(60_000)]
+  public async Task OnlyAnOutdatedClientIsToldToCheckForAnUpdate(bool checkForUpdate, bool expected)
+  {
+    var app = await CreateApp();
+    try
+    {
+      await app.Start(0, "", "", offlineMode: false, waitForUi: false, checkForUpdate: checkForUpdate).WaitAsync(TimeSpan.FromSeconds(20));
+      var arguments = File.ReadAllLines(Path.Join(scratch, "bin", "arguments"));
+      Assert.That(arguments.Contains("-forcesteamupdate"), Is.EqualTo(expected));
+      Assert.That(arguments, Does.Contain("-silent").And.Contain("-login"));
+    }
+    finally
+    {
+      await app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(10));
+    }
+  }
+
+  [Test]
+  public void StartArgumentsAddTheUpdateCheckBeforeTheLogin()
+  {
+    Assert.That(SteamClientApp.StartArguments("", false, false), Is.EqualTo(new[] { "-srt-logger-opened", "-silent", "-login", "" }));
+    Assert.That(SteamClientApp.StartArguments("", false, true), Is.EqualTo(new[] { "-srt-logger-opened", "-silent", "-forcesteamupdate", "-login", "" }));
+    Assert.That(SteamClientApp.StartArguments("someone", true, true), Is.EqualTo(new[] { "-srt-logger-opened", "-silent", "-forcesteamupdate" }));
+  }
 }

@@ -122,8 +122,26 @@ public class SteamClientApp
         return null;
     }
 
-    // waitForUi: false returns as soon as the client runs, a client without an account never shows a UI
-    public async Task Start(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi = true)
+    // An installed client only looks for an update about 2 minutes after it started. -forcesteamupdate makes its
+    // bootstrapper check, and download what it finds, right at the start.
+    internal static List<string> StartArguments(string username, bool offlineMode, bool checkForUpdate)
+    {
+        var arguments = new List<string>(ARGUMENTS);
+
+        if (checkForUpdate) arguments.Add("-forcesteamupdate");
+
+        if (!offlineMode)
+        {
+            arguments.Add("-login");
+            arguments.Add(username);
+        }
+
+        return arguments;
+    }
+
+    // waitForUi: false returns as soon as the client runs, a client without an account never shows a UI.
+    // checkForUpdate: the bootstrapper checks for an update at the start, for a client known to be outdated.
+    public async Task Start(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi = true, bool checkForUpdate = false)
     {
         this.forAppId = forAppId;
 
@@ -175,13 +193,7 @@ public class SteamClientApp
         globalConfig.SetProton9CompatForApp(0, 75);
         globalConfig.Save();
 
-        var arguments = new List<string>(ARGUMENTS);
-
-        if (!offlineMode)
-        {
-            arguments.Add("-login");
-            arguments.Add(username);
-        }
+        var arguments = StartArguments(username, offlineMode, checkForUpdate);
 
         var startInfo = new ProcessStartInfo
         {

@@ -398,12 +398,12 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       return;
     }
 
-    await SetUpClient(stamp);
+    await SetUpClient(stamp, version == ClientVersionState.Outdated);
   }
 
   // Starts the client until it has installed or updated itself. A client that exits once its update is
   // installed is started again to finish, a fresh install takes two downloads with a restart between them.
-  async Task SetUpClient(string stamp)
+  async Task SetUpClient(string stamp, bool checkForUpdate)
   {
     Console.WriteLine("Triggering steam client update");
     steamClientApp.DeferCompletionAfterExit = true;
@@ -419,7 +419,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
         {
           try
           {
-            await steamClientApp.Start(0, "", "", false, waitForUi: false);
+            await steamClientApp.Start(0, "", "", false, waitForUi: false, checkForUpdate: checkForUpdate);
 
             if (!steamClientApp.updating)
             {
