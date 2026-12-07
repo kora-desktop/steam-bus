@@ -399,12 +399,12 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       return;
     }
 
-    await SetUpClient(stamp);
+    await SetUpClient(stamp, ClientSetup.ForceUpdateCheck(installed, version), ClientSetup.CheckProvesCurrent(installed, version));
   }
 
   // Starts the client until it has installed or updated itself. A client that exits once its update is
   // installed is started again to finish, a fresh install takes two downloads with a restart between them.
-  async Task SetUpClient(string stamp)
+  async Task SetUpClient(string stamp, bool checkForUpdate, bool noUpdateProvesCurrent)
   {
     Console.WriteLine("Triggering steam client update");
     steamClientApp.DeferCompletionAfterExit = true;
@@ -420,7 +420,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
         {
           try
           {
-            await steamClientApp.Start(0, "", "", false, waitForUi: false);
+            await steamClientApp.Start(0, "", "", false, waitForUi: false, checkForUpdate: checkForUpdate);
 
             if (!steamClientApp.updating)
             {
@@ -428,7 +428,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
 
               // Wait for the client to exit before reporting, so a launch right after does not run into a client that is shutting down
               await steamClientApp.ShutdownSteamWithTimeoutAsync(SteamClientApp.STEAM_HEADLESS_SHUTDOWN_TIMEOUT);
-              ClientSetup.MarkChecked(stamp, DateTime.UtcNow);
+              if (noUpdateProvesCurrent) ClientSetup.MarkChecked(stamp, DateTime.UtcNow);
               OnDependencyInstallCompleted?.Invoke(SteamClientApp.STEAM_CLIENT_APP_ID.ToString());
               return;
             }

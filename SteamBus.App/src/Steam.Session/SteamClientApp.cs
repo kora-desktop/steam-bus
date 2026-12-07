@@ -98,9 +98,13 @@ public class SteamClientApp
     public static bool IsClientStartedLine(string line) =>
         IsClientUiLine(line) || line.Contains("Starting steamwebhelper");
 
-    // Also printed on a headless display with no account logged in (fresh install)
+    // Also printed on a headless display with no account logged in. Clients before Nov 2026 print the launcher
+    // service line, the 64-bit client of Nov 13 2026 does not: it prints that its web helper and system query run.
     public static bool IsClientRunningLine(string line) =>
-        IsClientStartedLine(line) || line.Contains("steam-runtime-launcher-service is running");
+        IsClientStartedLine(line)
+        || line.Contains("steam-runtime-launcher-service is running")
+        || line.Contains("appid(cefwebhelper)")
+        || line.Contains("Running query: 1 - GpuTopology");
 
     // Printed by the bootstrapper right before it restarts the updated client
     public static bool IsUpdateInstalledLine(string line) =>
@@ -119,8 +123,26 @@ public class SteamClientApp
         return null;
     }
 
-    // waitForUi: false returns as soon as the client runs, a client without an account never shows a UI
-    public async Task Start(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi = true)
+    // An installed client only looks for an update about 2 minutes after it started. -forcesteamupdate makes its
+    // bootstrapper check, and download what it finds, right at the start.
+    internal static List<string> StartArguments(string username, bool offlineMode, bool checkForUpdate)
+    {
+        var arguments = new List<string>(ARGUMENTS);
+
+        if (checkForUpdate) arguments.Add("-forcesteamupdate");
+
+        if (!offlineMode)
+        {
+            arguments.Add("-login");
+            arguments.Add(username);
+        }
+
+        return arguments;
+    }
+
+    // waitForUi: false returns as soon as the client runs, a client without an account never shows a UI.
+    // checkForUpdate: the bootstrapper checks for an update at the start, for a client known to be outdated.
+    public async Task Start(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi = true, bool checkForUpdate = false)
     {
         this.forAppId = forAppId;
 
@@ -172,13 +194,7 @@ public class SteamClientApp
         globalConfig.SetProton9CompatForApp(0, 75);
         globalConfig.Save();
 
-        var arguments = new List<string>(ARGUMENTS);
-
-        if (!offlineMode)
-        {
-            arguments.Add("-login");
-            arguments.Add(username);
-        }
+        var arguments = StartArguments(username, offlineMode, checkForUpdate);
 
         var startInfo = new ProcessStartInfo
         {
