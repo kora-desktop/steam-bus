@@ -88,10 +88,13 @@ public class OwnClientTests
     return process;
   }
 
-  static async Task<SteamClientApp> CreateApp()
+  static async Task<SteamClientApp> CreateApp(double previousClientExitSeconds = 45)
   {
     var tools = Directory.CreateDirectory(Path.Join(BaseDirectory.DataHome, "steambus", "tools")).FullName;
-    return new SteamClientApp(new DisplayManager(startHeadless: false), await DepotConfigStore.CreateAsync([]), await DepotConfigStore.CreateAsync([tools]));
+    return new SteamClientApp(new DisplayManager(startHeadless: false), await DepotConfigStore.CreateAsync([]), await DepotConfigStore.CreateAsync([tools]))
+    {
+      PreviousClientExitTimeout = TimeSpan.FromSeconds(previousClientExitSeconds),
+    };
   }
 
   async Task<Process> StartOurs(SteamClientApp app)
@@ -225,5 +228,64 @@ public class OwnClientTests
     var notXvfb = Launch("/bin/sh", ["-c", "sleep 30", "-noreset", "-ac", ":97", "-screen", "0", "800x600x24"]);
     File.WriteAllText(lockFile, $"{notXvfb.Id,10}\n");
     Assert.That(DisplayManager.LeftoverHeadlessDisplay(locks), Is.Empty);
+  }
+
+  // A game quit and launched again at once: the quit's shutdown has begun when the launch asks for a client
+  [Test, Timeout(60_000)]
+  public async Task ALaunchDuringAQuitsShutdownStartsANewClient()
+  {
+    var app = await CreateApp();
+    var first = await StartOurs(app);
+    // Off the client's output thread, which StartOurs resumes on: the game ran and quit long after its client started
+    await Task.Delay(200);
+
+    var quit = app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(10));
+    await app.Start(0, "", "", offlineMode: true, waitForUi: false).WaitAsync(TimeSpan.FromSeconds(20));
+
+    Assert.That(first.HasExited, Is.True);
+    Assert.That(app.running, Is.True);
+    await WaitUntil(() => SteamClientApp.RootClientId() is int id && id != first.Id, "the new client writes steam.pid", 5);
+    started.Add(Process.GetProcessById(SteamClientApp.RootClientId()!.Value));
+    Assert.That(await quit.WaitAsync(TimeSpan.FromSeconds(10)), Is.False);
+  }
+
+  [Test, Timeout(60_000)]
+  public async Task ALaunchBeforeAQuitsShutdownBeginsKeepsTheClient()
+  {
+    var app = await CreateApp();
+    var ours = await StartOurs(app);
+
+    var shutdown = app.RequestShutdown();
+    await app.WaitForPreviousClient().WaitAsync(TimeSpan.FromSeconds(5));
+    Assert.That(shutdown.IsCancellationRequested, Is.True);
+
+    Assert.That(await app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(10), shutdown), Is.False);
+    Assert.That(ours.HasExited, Is.False);
+    Assert.That(app.running, Is.True);
+  }
+
+  [Test, Timeout(60_000)]
+  public async Task ALaunchGivesUpOnAClientThatNeverExitsAndSaysSo()
+  {
+    var app = await CreateApp(previousClientExitSeconds: 0.5);
+    var ours = await StartOurs(app);
+    File.WriteAllText(Path.Join(OurConfig, "ignore-shutdown"), "");
+
+    var quit = app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(3));
+    Tmds.DBus.DBusException? error = null;
+    try
+    {
+      await app.Start(0, "", "", offlineMode: true, waitForUi: false).WaitAsync(TimeSpan.FromSeconds(20));
+    }
+    catch (Tmds.DBus.DBusException e)
+    {
+      error = e;
+    }
+
+    Assert.That(error?.ErrorName, Is.EqualTo(DbusErrors.Timeout));
+    Assert.That(error.ErrorMessage, Does.Contain("previous Steam client did not exit"));
+    // The quit still stops it in the end
+    Assert.That(await quit.WaitAsync(TimeSpan.FromSeconds(20)), Is.True);
+    Assert.That(ours.HasExited, Is.True);
   }
 }
