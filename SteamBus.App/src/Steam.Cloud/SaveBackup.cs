@@ -172,7 +172,7 @@ public class SaveBackup
   public static string BackupName(string cloudPath)
   {
     var (rootName, relative) = CloudUtils.SplitRootPath(cloudPath);
-    var parts = relative.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries)
+    var parts = relative.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries)
       .Where(part => part != ".")
       .Select(part => part == ".." ? "_" : part);
     var first = rootName.Length == 0 ? "remote" : rootName.Replace('/', '_').Replace('\\', '_');
