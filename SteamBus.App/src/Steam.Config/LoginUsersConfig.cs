@@ -162,7 +162,7 @@ public class LoginUsersConfig
         return data;
     }
 
-    private void UpdateUserSharedConfig(string accountId)
+    internal void UpdateUserSharedConfig(string accountId)
     {
         // Updates other user related config
         var steamConfigDir = SteamConfig.GetConfigDirectory();
@@ -176,10 +176,25 @@ public class LoginUsersConfig
             return;
         }
 
-        var stream = File.OpenText(path);
-        var content = stream.ReadToEnd();
-        var userSharedConfigData = KeyValue.LoadFromString(content)!;
-        stream.Close();
+        // This is the user's roaming client config: change only our keys, and leave
+        // the file alone when it can't be read as one.
+        KeyValue? userSharedConfigData;
+        try
+        {
+            userSharedConfigData = KeyValue.LoadFromString(File.ReadAllText(userSharedConfigPath));
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"WARN: Leaving {userSharedConfigPath} untouched, it could not be read: {ex.Message}");
+            return;
+        }
+
+        if (userSharedConfigData == null || userSharedConfigData.Name != "UserRoamingConfigStore")
+        {
+            Console.WriteLine($"WARN: Leaving {userSharedConfigPath} untouched, it is not a UserRoamingConfigStore file");
+            return;
+        }
+
         userSharedConfigData = UpdateUserSharedConfig(userSharedConfigData);
         userSharedConfigData.SaveToFileWithAtomicRename(userSharedConfigPath);
     }
