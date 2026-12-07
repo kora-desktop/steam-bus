@@ -264,4 +264,82 @@ public class ClientSetupTests
     File.WriteAllText(Path.Join(root, "ubuntu12_32", "steamclient.so"), "");
     Assert.That(ClientSetup.Present(recorded, root), Is.EqualTo(recorded));
   }
+
+  static string InstalledClientRoot(ulong version)
+  {
+    var root = Directory.CreateTempSubdirectory("steambus-root-").FullName;
+    Directory.CreateDirectory(Path.Join(root, "ubuntu12_32"));
+    File.WriteAllText(Path.Join(root, "ubuntu12_32", "steamclient.so"), "");
+    Directory.CreateDirectory(Path.Join(root, "package"));
+    File.WriteAllText(Path.Join(root, "package", "steam_client_ubuntu12.manifest"), $"\"ubuntu12\"\n{{\n\t\"version\" \"{version}\"\n}}\n");
+    return root;
+  }
+
+  [Test]
+  public async Task AnUpdatesRecordIsLoadedAgainAfterARestart()
+  {
+    await Updating(defer: false);
+    var tools = Path.Join(BaseDirectory.DataHome, "steambus", "tools");
+
+    var restarted = await DepotConfigStore.CreateAsync([tools]);
+
+    Assert.That(restarted.GetInstalledAppInfo().Select(info => info.AppId), Does.Contain(SteamClientApp.STEAM_CLIENT_APP_ID.ToString()));
+    Assert.That(Path.GetDirectoryName(Path.GetDirectoryName(SteamClientApp.GetManifestDirectory())), Is.EqualTo(tools));
+  }
+
+  [Test]
+  public async Task AClientRecordedWhereTheStoreNeverLoadedItIsStillInstalled()
+  {
+    // What SteamBus wrote before: next to the tools folder instead of inside it
+    var data = Directory.CreateTempSubdirectory("steambus-data-").FullName;
+    var tools = Directory.CreateDirectory(Path.Join(data, "tools")).FullName;
+    var old = await DepotConfigStore.CreateAsync([tools]);
+    old.EnsureEntryExists(Directory.CreateDirectory(Path.Join(tools, "steam")).FullName, SteamClientApp.STEAM_CLIENT_APP_ID, "Steam");
+    old.SetNewVersion(SteamClientApp.STEAM_CLIENT_APP_ID, 1773426488, "public", "english", "linux", []);
+    old.Save(SteamClientApp.STEAM_CLIENT_APP_ID);
+    Assert.That(File.Exists(Path.Join(data, "appmanifest_769.acf")), Is.True);
+
+    var restarted = await DepotConfigStore.CreateAsync([tools]);
+    Assert.That(restarted.GetInstalledAppInfo(), Is.Empty);
+
+    var installed = ClientSetup.Present(restarted.GetInstalledAppInfo(), InstalledClientRoot(1773426488));
+    Assert.That(installed.Select(app => app.AppId), Is.EqualTo(new[] { "769" }));
+    Assert.That(installed[0].Version, Is.EqualTo("1773426488"));
+    Assert.That(installed[0].UpdatePending, Is.False);
+    // The old record is left alone
+    Assert.That(File.Exists(Path.Join(data, "appmanifest_769.acf")), Is.True);
+  }
+
+  [Test]
+  public void AnInstalledClientWithNoRecordIsStillInstalled()
+  {
+    InstalledAppDescription[] others = [new() { AppId = "228980" }];
+
+    var installed = ClientSetup.Present(others, InstalledClientRoot(1792618285));
+    Assert.That(installed.Select(app => app.AppId), Is.EqualTo(new[] { "228980", "769" }));
+    Assert.That(installed[1].Version, Is.EqualTo("1792618285"));
+
+    // A client with no manifest left in package/ is installed too, of an unknown version
+    var noManifest = InstalledClientRoot(1792618285);
+    File.Delete(Path.Join(noManifest, "package", "steam_client_ubuntu12.manifest"));
+    Assert.That(ClientSetup.Present([], noManifest).Select(app => app.Version), Is.EqualTo(new[] { "" }));
+  }
+
+  [Test]
+  public void AClientWithARecordKeepsItsRecord()
+  {
+    var recorded = new InstalledAppDescription { AppId = "769", Version = "1773426488", LatestVersion = "1792618285", UpdatePending = true };
+
+    Assert.That(ClientSetup.Present([recorded], InstalledClientRoot(1792618285)), Is.EqualTo(new[] { recorded }));
+  }
+
+  [Test]
+  public void AClientWhoseFilesAreGoneIsNotInstalledWhateverIsRecorded()
+  {
+    var root = InstalledClientRoot(1773426488);
+    Directory.Delete(Path.Join(root, "ubuntu12_32"), recursive: true);
+
+    Assert.That(ClientSetup.Present([new() { AppId = "769" }], root), Is.Empty);
+    Assert.That(ClientSetup.Present([], root), Is.Empty);
+  }
 }
