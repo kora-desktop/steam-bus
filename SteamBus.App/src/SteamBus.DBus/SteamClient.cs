@@ -2226,9 +2226,6 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       if (exception is null)
       {
         downloaded += file.Size;
-        file.SyncState = ERemoteStorageSyncState.unknown;
-        file.LocalTime = file.RemoteTime;
-        file.Time = file.RemoteTime;
         OnCloudSaveSyncProgressed?.Invoke(new CloudSyncProgress
         {
           AppdId = appIdString,
@@ -2239,31 +2236,13 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       else
       {
         Console.WriteLine("a file encountered an error {0}", exception);
-        file.SyncState = ERemoteStorageSyncState.inprogress;
-        file.Time = 0;
-        file.LocalTime = 0;
         currentError = CloudSyncCompletion.FileError(exception, currentError, SyncState.Download);
       }
-      cachedFiles[file.GetRemotePath()] = file;
     }
 
+    await RecordCloudStateAsync(appidParsed, remoteCacheFile, paths, platformToSync, [], SyncState.Download);
     await CloudSyncCompletion.CompleteDownloadAsync(appIdString, currentError,
-      () =>
-      {
-        // Set this to unknown for now, this shouldnt break anything afaik
-        remoteCacheFile.UpdateLocalCache(changelist.current_change_number, "-1", [.. cachedFiles.Values]);
-        remoteCacheFile.Save();
-
-        KeyValue autocloud = new("steam_autocloud.vdf");
-        autocloud.Children.Add(new KeyValue("accountid", this.session.SteamUser.SteamID.AccountID.ToString()));
-        foreach (var location in paths)
-        {
-          if (location.alias.Length == 0) continue;
-          var path = System.IO.Path.Join(location.path, "steam_autocloud.vdf");
-          Disk.EnsureParentFolderExists(path);
-          autocloud.SaveToFileWithAtomicRename(path);
-        }
-      },
+      () => WriteAutocloud(paths),
       progress => OnCloudSaveSyncProgressed?.Invoke(progress),
       failure => OnCloudSyncFailed?.Invoke(failure));
     Console.WriteLine("Download complete");
@@ -2370,9 +2349,8 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
 
     foreach (var file in analysis.changedLocal)
     {
-      cachedFiles.TryGetValue(file.GetRemotePath(), out var uploadFile);
-      uploadFile ??= new RemoteCacheFile(file);
-      uploadFile.SyncState = ERemoteStorageSyncState.inprogress;
+      // Described by the file on disk: a cached entry holds the sha and size of the copy before it.
+      var uploadFile = new RemoteCacheFile(file);
       totalSize += uploadFile.Size;
       var fspath = uploadFile.GetRemotePath();
       // Map the path to file system
@@ -2406,8 +2384,6 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       if (exception is null)
       {
         uploaded += file.Size;
-        file.SyncState = ERemoteStorageSyncState.unknown;
-        file.RemoteTime = file.LocalTime;
 
         OnCloudSaveSyncProgressed?.Invoke(new CloudSyncProgress
         {
@@ -2419,18 +2395,13 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       else
       {
         Console.WriteLine("a file encountered an error {0}", exception);
-        file.SyncState = ERemoteStorageSyncState.inprogress;
-        file.RemoteTime = 0;
         currentError = CloudSyncCompletion.FileError(exception, currentError, SyncState.Upload);
       }
-      cachedFiles[file.GetRemotePath()] = file;
     }
     foreach (var file in analysis.missingLocal)
     {
       cachedFiles.TryGetValue(file.GetRemotePath(), out var uploadFile);
       if (uploadFile == null) continue;
-      uploadFile.PersistState = SteamKit2.Internal.ECloudStoragePersistState.k_ECloudStoragePersistStateDeleted;
-      uploadFile.SyncState = ERemoteStorageSyncState.inprogress;
       var delRes = await this.session.steamCloud.DeleteFileAsync(appidParsed, file.GetRemotePath(), uploadData.batch_id);
       if (delRes == null)
       {
@@ -2438,28 +2409,46 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
         currentError ??= DbusErrors.CloudFileUpload;
         continue;
       }
-      cachedFiles.Remove(file.GetRemotePath());
     }
     var eResult = currentError == null ? EResult.OK : EResult.Fail;
     await CloudSyncCompletion.CompleteUploadAsync(appid, currentError,
-      async () => await this.session.steamCloud.CompleteAppUploadBatch(appidParsed, uploadData.batch_id, (uint)eResult) != null,
-      () =>
+      async () =>
       {
-        remoteCacheFile.UpdateLocalCache(uploadData.app_change_number, "-1", [.. cachedFiles.Values]);
-        remoteCacheFile.Save();
-        KeyValue autocloud = new("steam_autocloud.vdf");
-        autocloud.Children.Add(new KeyValue("accountid", this.session.SteamUser.SteamID.AccountID.ToString()));
-        foreach (var location in paths)
+        try
         {
-          if (location.alias.Length == 0) continue;
-          var path = System.IO.Path.Join(location.path, "steam_autocloud.vdf");
-          Disk.EnsureParentFolderExists(path);
-          autocloud.SaveToFileWithAtomicRename(path);
+          return await this.session.steamCloud.CompleteAppUploadBatch(appidParsed, uploadData.batch_id, (uint)eResult) != null;
+        }
+        finally
+        {
+          // Steam advances the change number even for a failed batch, so the cache is read back either way.
+          await RecordCloudStateAsync(appidParsed, remoteCacheFile, paths, platformToSync, filesToDelete, SyncState.Upload);
         }
       },
+      () => WriteAutocloud(paths),
       progress => OnCloudSaveSyncProgressed?.Invoke(progress),
       failure => OnCloudSyncFailed?.Invoke(failure));
     Console.WriteLine("Upload complete");
+  }
+
+  // Records what Steam Cloud now holds as the cache Steam's client syncs from.
+  Task RecordCloudStateAsync(uint appId, RemoteCache cache, CloudPathObject[] paths, ERemoteStoragePlatform platform, IReadOnlyCollection<string> deleted, SyncState direction)
+  {
+    var steamCloud = this.session!.steamCloud!;
+    return CloudCacheState.RecordAsync(cache, () => steamCloud.GetFilesChangelistAsync(appId, null),
+      () => Steam.Cloud.SteamCloud.MapFilePaths(paths), platform, deleted, direction);
+  }
+
+  void WriteAutocloud(CloudPathObject[] paths)
+  {
+    KeyValue autocloud = new("steam_autocloud.vdf");
+    autocloud.Children.Add(new KeyValue("accountid", this.session!.SteamUser!.SteamID!.AccountID.ToString()));
+    foreach (var location in paths)
+    {
+      if (location.alias.Length == 0) continue;
+      var path = System.IO.Path.Join(location.path, "steam_autocloud.vdf");
+      Disk.EnsureParentFolderExists(path);
+      autocloud.SaveToFileWithAtomicRename(path);
+    }
   }
 
   public async Task<ulong> GetDownloadSizeAsync(string appIdString, InstallOptions options)
