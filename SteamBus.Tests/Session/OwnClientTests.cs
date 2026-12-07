@@ -106,6 +106,33 @@ public class OwnClientTests
   static string Name(Process process) => File.ReadAllText($"/proc/{process.Id}/comm").Trim();
 
   [Test, Timeout(60_000)]
+  public async Task OurClientStartsUnableToPlaySound()
+  {
+    var ours = await StartOurs(await CreateApp());
+
+    var environment = File.ReadAllText($"/proc/{ours.Id}/environ").Split('\0');
+    Assert.That(environment, Is.SupersetOf(new[]
+    {
+      "PULSE_SINK=steambus-no-output",
+      "PULSE_PROP=node.dont-fallback=true",
+      "ALSA_CONFIG_PATH=/dev/null",
+      "SDL_AUDIO_DRIVER=dummy",
+      "SDL_AUDIODRIVER=dummy",
+    }));
+  }
+
+  [TestCase("PULSE_SERVER")]
+  [TestCase("PULSE_SOURCE")]
+  public void OurClientCanStillRecordForSteamVoice(string variable)
+  {
+    var startInfo = new ProcessStartInfo("steam");
+    var before = startInfo.Environment.TryGetValue(variable, out var value) ? value : null;
+    SteamClientApp.SilencePlayback(startInfo);
+
+    Assert.That(startInfo.Environment.TryGetValue(variable, out var after) ? after : null, Is.EqualTo(before));
+  }
+
+  [Test, Timeout(60_000)]
   public async Task AnotherSteamSurvivesStartAndShutdown()
   {
     var foreign = StartForeignSteam();
