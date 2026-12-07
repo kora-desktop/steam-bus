@@ -326,6 +326,37 @@ public class ClientSetupTests
   }
 
   [Test]
+  public void AnInstalledClientWithNoRecordIsListedAsDoneInAFolderThatExists()
+  {
+    var root = InstalledClientRoot(1792618285);
+    File.WriteAllText(Path.Join(root, "package", "steam_client_ubuntu12.manifest"),
+      "\"ubuntu12\"\n{\n\t\"version\" \"1792618285\"\n\t\"bins\"\n\t{\n\t\t\"file\" \"bins.zip\"\n\t\t\"size\" \"1000\"\n\t}\n\t\"client\"\n\t{\n\t\t\"file\" \"client.zip\"\n\t\t\"size\" \"234\"\n\t}\n}\n");
+
+    var client = ClientSetup.Present([], root).Single();
+
+    // Playserve takes a size of 0 for a download that is still running
+    Assert.That(client.DownloadedBytes, Is.EqualTo(1234UL));
+    Assert.That(client.TotalDownloadSize, Is.EqualTo(1234UL));
+    Assert.That(client.DiskSize, Is.EqualTo(1234UL));
+    // Playserve drops a record whose folder is missing, and a removal deletes the folder: it is SteamBus's, not Steam's
+    Assert.That(Directory.Exists(client.InstalledPath), Is.True);
+    Assert.That(client.InstalledPath, Is.EqualTo(SteamClientApp.GetManifestDirectory()));
+    Assert.That(client.InstalledPath, Is.Not.EqualTo(root));
+  }
+
+  [Test]
+  public void AnInstalledClientWhoseManifestListsNoSizesIsStillNotEmpty()
+  {
+    var client = ClientSetup.Present([], InstalledClientRoot(1792618285)).Single();
+    Assert.That(client.TotalDownloadSize, Is.GreaterThan(0UL));
+    Assert.That(client.DiskSize, Is.GreaterThan(0UL));
+
+    var noManifest = InstalledClientRoot(1792618285);
+    File.Delete(Path.Join(noManifest, "package", "steam_client_ubuntu12.manifest"));
+    Assert.That(ClientSetup.Present([], noManifest).Single().DiskSize, Is.GreaterThan(0UL));
+  }
+
+  [Test]
   public void AClientWithARecordKeepsItsRecord()
   {
     var recorded = new InstalledAppDescription { AppId = "769", Version = "1773426488", LatestVersion = "1792618285", UpdatePending = true };

@@ -60,17 +60,38 @@ public static class ClientSetup
         if (dependencies.Any(dependency => dependency.AppId == clientId))
             return dependencies;
 
-        var version = ClientVersionCheck.Installed(steamRoot)?.Version.ToString() ?? "";
+        var installed = ClientVersionCheck.Installed(steamRoot);
+        var version = installed?.Version.ToString() ?? "";
+        // Playserve reads a size of 0 as a download in progress, and drops a record whose folder is missing
+        var size = Math.Max(1, installed is { } manifest ? ClientVersionCheck.PackageSize(steamRoot, manifest.Name) : 0);
         return [.. dependencies, new InstalledAppDescription
         {
             AppId = clientId,
-            InstalledPath = SteamClientApp.GetManifestDirectory(),
+            InstalledPath = ToolsFolder(),
+            DownloadedBytes = size,
+            TotalDownloadSize = size,
+            DiskSize = size,
             Version = version,
             LatestVersion = version,
             Os = "linux",
             Language = "english",
             DisabledDlc = [],
         }];
+    }
+
+    // SteamBus's own folder for the client, never Steam's: removing a tool removes its folder
+    static string ToolsFolder()
+    {
+        var folder = SteamClientApp.GetManifestDirectory();
+        try
+        {
+            Directory.CreateDirectory(folder);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Could not create {folder}: {e.Message}");
+        }
+        return folder;
     }
 
     public static string CheckedStampPath() =>
