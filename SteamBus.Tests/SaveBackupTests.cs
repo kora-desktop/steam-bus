@@ -163,6 +163,15 @@ public class SaveBackupTests
   }
 
   [Test]
+  public void TheTwoNewestBackupsStayWhateverTheSizeCapSays()
+  {
+    var backup = Backups(maxBytes: 100);
+    for (var i = 1; i <= 3; i++) backup.Backup(Account, App, "client-start", [Save(new string((char)('a' + i), 60))]);
+
+    Assert.That(backup.List(Account, App).Select(BackedUp), Is.EqualTo(new[] { new string('c', 60), new string('d', 60) }));
+  }
+
+  [Test]
   public async Task AFailedBackupDoesNotStopTheDownload()
   {
     var local = Save("progress").LocalPath;

@@ -23,6 +23,7 @@ public class SaveBackup
   public const int DEFAULT_KEEP = 5;
   public const long DEFAULT_MAX_BYTES_PER_GAME = 256L * 1024 * 1024;
   public const string MANIFEST_NAME = "backup.json";
+  const int MIN_KEPT = 2;
   const string PARTIAL_PREFIX = ".partial-";
 
   static readonly object gate = new();
@@ -35,7 +36,7 @@ public class SaveBackup
   public SaveBackup(string root, int keep = DEFAULT_KEEP, long maxBytesPerGame = DEFAULT_MAX_BYTES_PER_GAME, Func<DateTime>? now = null)
   {
     this.root = root;
-    this.keep = Math.Max(1, keep);
+    this.keep = Math.Max(MIN_KEPT, keep);
     this.maxBytesPerGame = maxBytesPerGame;
     this.now = now ?? (() => DateTime.UtcNow);
   }
@@ -130,13 +131,14 @@ public class SaveBackup
     }
   }
 
-  // Drops the oldest backups past the count or size limit, always keeping the newest
+  // Drops the oldest backups past the count or size limit, always keeping the two newest: the one before the latest
+  // may be the good copy from before a bad cloud download, and the next launch makes a new backup.
   void Prune(uint accountId, uint appId)
   {
     var backups = List(accountId, appId);
     var sizes = backups.ToDictionary(path => path, DirectorySize);
     var total = sizes.Values.Sum();
-    while (backups.Count > 1 && (backups.Count > keep || total > maxBytesPerGame))
+    while (backups.Count > MIN_KEPT && (backups.Count > keep || total > maxBytesPerGame))
     {
       var oldest = backups[0];
       backups.RemoveAt(0);
