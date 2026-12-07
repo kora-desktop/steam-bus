@@ -45,6 +45,16 @@ public static class ClientSetup
         return ClientSetupNeed.Run;
     }
 
+    // -forcesteamupdate for a client that may be outdated. Unreachable update hosts (Unknown) still start the client, checked in the
+    // VM: its own check fails and it carries on. A fresh install checks anyway.
+    public static bool ForceUpdateCheck(bool installed, ClientVersionState version) =>
+        installed && version != ClientVersionState.UpToDate;
+
+    // A client that starts and finds nothing to update only proves it is current when the version check had an answer.
+    // Without one the next setup asks again, instead of trusting the client for 6 hours.
+    public static bool CheckProvesCurrent(bool installed, ClientVersionState version) =>
+        !installed || version != ClientVersionState.Unknown;
+
     // The bootstrapper alone has no steamclient.so, an installed client has one
     public static bool IsInstalled(string steamRoot) =>
         new[] { "ubuntu12_32", "ubuntu12_64", "linux64" }.Any(dir => File.Exists(Path.Join(steamRoot, dir, "steamclient.so")));

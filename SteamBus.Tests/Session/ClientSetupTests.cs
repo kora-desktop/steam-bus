@@ -43,6 +43,24 @@ public class ClientSetupTests
     Assert.That(ClientSetup.Need(false, false, false, true, ClientVersionState.Unknown, Now.AddHours(-1), Now), Is.EqualTo(ClientSetupNeed.RecentlyChecked));
   }
 
+  [TestCase(true, ClientVersionState.Unknown, true)]
+  [TestCase(true, ClientVersionState.Outdated, true)]
+  [TestCase(true, ClientVersionState.UpToDate, false)]
+  [TestCase(false, ClientVersionState.Unknown, false)]
+  public void TheUpdateCheckIsForcedForAnInstalledClientThatIsNotKnownCurrent(bool installed, ClientVersionState version, bool forced)
+  {
+    Assert.That(ClientSetup.ForceUpdateCheck(installed, version), Is.EqualTo(forced));
+  }
+
+  [TestCase(true, ClientVersionState.Unknown, false)]
+  [TestCase(true, ClientVersionState.UpToDate, true)]
+  [TestCase(true, ClientVersionState.Outdated, true)]
+  [TestCase(false, ClientVersionState.Unknown, true)]
+  public void OnlyAnAnsweredVersionCheckLetsAnUnchangedClientCountAsChecked(bool installed, ClientVersionState version, bool counts)
+  {
+    Assert.That(ClientSetup.CheckProvesCurrent(installed, version), Is.EqualTo(counts));
+  }
+
   [Test]
   public void AnOpenWithARunningClientLeavesItRunning()
   {
