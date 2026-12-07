@@ -271,6 +271,39 @@ public class CloudUtils
         }
     }
 
+    // Where a cloud file lives on disk, given the save locations of the game
+    public static string LocalPathOf(string cloudPath, CloudPathObject[] paths)
+    {
+        var fspath = cloudPath;
+        foreach (var location in paths)
+        {
+            // If there is no variable, we want a default location
+            if (location.alias.Length == 0)
+            {
+                if (fspath[0] != '%')
+                {
+                    fspath = Path.Join(location.path, fspath);
+                }
+                continue;
+            }
+            var newpath = fspath.Replace(location.alias, location.path, StringComparison.CurrentCultureIgnoreCase);
+            if (newpath != fspath)
+            {
+                fspath = newpath;
+                break;
+            }
+        }
+        return fspath;
+    }
+
+    // Maps each file to its place on disk and backs up the ones a download would overwrite or delete, before any is written
+    public static List<(RemoteCacheFile File, string Path)> PrepareDownload(uint accountId, uint appId, IEnumerable<RemoteCacheFile> files, CloudPathObject[] paths, SaveBackup backup)
+    {
+        var targets = files.Select(file => (File: file, Path: LocalPathOf(file.GetRemotePath(), paths))).ToList();
+        backup.Backup(accountId, appId, "download", targets.Select(target => new SaveFile(target.File.GetRemotePath(), target.Path)));
+        return targets;
+    }
+
     // Splits path after the variable
     public static (string, string) SplitRootPath(string path)
     {

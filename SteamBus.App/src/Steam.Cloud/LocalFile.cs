@@ -8,6 +8,7 @@ public class LocalFile : IRemoteFile
 {
   // File system path to the file
   private readonly string filePath;
+  public string FilePath => filePath;
   // Relative path to the SearchRoot
   public string RelativePath { get; private set; }
   // Dir where search happened, like %GameInstall%b1/Save/UserID
