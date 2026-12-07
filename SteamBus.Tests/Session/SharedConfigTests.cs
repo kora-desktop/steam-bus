@@ -3,12 +3,14 @@ using SteamKit2;
 
 namespace SteamBus.Tests.Session;
 
+// sharedconfig.vdf roams to the user's other devices through Steam Cloud, so a sign-in here never touches it.
 // In this namespace for PrivateHome: the files live under the throwaway HOME.
 public class SharedConfigTests
 {
-  const string AccountMarker = "LoginUsersOnlyAccountName";
+  const string Sub = "76561190000000000";
 
   string accountId = "";
+  string userData = "";
   string sharedConfigPath = "";
   LoginUsersConfig loginUsers = null!;
 
@@ -16,104 +18,42 @@ public class SharedConfigTests
   public void SetUp()
   {
     accountId = Guid.NewGuid().ToString("N");
-    sharedConfigPath = Path.Join(SteamConfig.GetConfigDirectory(), "userdata", accountId, "7", "remote", "sharedconfig.vdf");
+    userData = Path.Join(SteamConfig.GetConfigDirectory(), "userdata", accountId);
+    sharedConfigPath = Path.Join(userData, "7", "remote", "sharedconfig.vdf");
 
     var loginUsersPath = Path.Join(SteamConfig.GetConfigDirectory(), "config", $"loginusers-{accountId}.vdf");
     Directory.CreateDirectory(Path.GetDirectoryName(loginUsersPath)!);
     loginUsers = new LoginUsersConfig(loginUsersPath);
-    loginUsers.SetUser("76561190000000000", AccountMarker, "Persona");
-    loginUsers.Save();
+    loginUsers.SetUser(Sub, "account", "Persona");
   }
 
-  KeyValue Write(string content)
+  [Test]
+  public void SignInCreatesNoRoamingConfig()
   {
+    loginUsers.UpdateConfigFiles(Sub, accountId, wantsOfflineMode: false);
+
+    Assert.That(Directory.Exists(Path.Join(userData, "7")), Is.False);
+  }
+
+  [Test]
+  public void SignInLeavesTheRoamingConfigAsItIs()
+  {
+    const string content = "\"UserRoamingConfigStore\"\n{\n\t\"DisableAllToasts\"\t\t\"0\"\n\t\"Language\"\t\t\"german\"\n}\n";
     Directory.CreateDirectory(Path.GetDirectoryName(sharedConfigPath)!);
     File.WriteAllText(sharedConfigPath, content);
-    return KeyValue.LoadFromString(content)!;
+
+    loginUsers.UpdateConfigFiles(Sub, accountId, wantsOfflineMode: false);
+
+    Assert.That(File.ReadAllText(sharedConfigPath), Is.EqualTo(content));
   }
 
   [Test]
-  public void MissingFileIsCreatedWithTheToastSettings()
+  public void SignInStillSilencesThisDevicesFriendNotifications()
   {
-    loginUsers.UpdateUserSharedConfig(accountId);
+    loginUsers.UpdateConfigFiles(Sub, accountId, wantsOfflineMode: false);
 
-    var saved = KeyValue.LoadAsText(sharedConfigPath)!;
-    Assert.That(saved.Name, Is.EqualTo("UserRoamingConfigStore"));
-    Assert.That(saved["DisableAllToasts"].AsString(), Is.EqualTo("1"));
-    Assert.That(saved["DisableToastsInGame"].AsString(), Is.EqualTo("1"));
-  }
-
-  [Test]
-  public void ExistingSettingsAreKept()
-  {
-    Write("""
-      "UserRoamingConfigStore"
-      {
-        "Software"
-        {
-          "Valve"
-          {
-            "Steam"
-            {
-              "Language"    "french"
-              "Apps"
-              {
-                "440"
-                {
-                  "Tags"    "favorite"
-                }
-              }
-            }
-          }
-        }
-        "DisableAllToasts"    "0"
-        "SomethingElse"       "keep me"
-      }
-      """);
-
-    loginUsers.UpdateUserSharedConfig(accountId);
-
-    var saved = KeyValue.LoadAsText(sharedConfigPath)!;
-    Assert.That(saved.Name, Is.EqualTo("UserRoamingConfigStore"));
-    Assert.That(saved["Software"]["Valve"]["Steam"]["Language"].AsString(), Is.EqualTo("french"));
-    Assert.That(saved["Software"]["Valve"]["Steam"]["Apps"]["440"]["Tags"].AsString(), Is.EqualTo("favorite"));
-    Assert.That(saved["SomethingElse"].AsString(), Is.EqualTo("keep me"));
-    Assert.That(saved["DisableAllToasts"].AsString(), Is.EqualTo("1"));
-    Assert.That(saved["DisableToastsInGame"].AsString(), Is.EqualTo("1"));
-  }
-
-  [Test]
-  public void LoginUsersContentNeverLandsInSharedConfig()
-  {
-    Write("\"UserRoamingConfigStore\"\n{\n\t\"Language\"\t\"german\"\n}\n");
-
-    loginUsers.UpdateUserSharedConfig(accountId);
-
-    var text = File.ReadAllText(sharedConfigPath);
-    Assert.That(text, Does.Not.Contain(AccountMarker));
-    Assert.That(text, Does.Not.Contain("\"users\""));
-    Assert.That(text, Does.Not.Contain("RememberPassword"));
-  }
-
-  [Test]
-  public void UnreadableFileIsLeftAlone()
-  {
-    const string broken = "\"UserRoamingConfigStore\"\n{\n\t\"Language\"\t\"german";
-    Write(broken);
-
-    Assert.DoesNotThrow(() => loginUsers.UpdateUserSharedConfig(accountId));
-
-    Assert.That(File.ReadAllText(sharedConfigPath), Is.EqualTo(broken));
-  }
-
-  [Test]
-  public void FileOfAnotherKindIsLeftAlone()
-  {
-    var other = "\"users\"\n{\n\t\"1\"\n\t{\n\t\t\"AccountName\"\t\"someone\"\n\t}\n}\n";
-    Write(other);
-
-    loginUsers.UpdateUserSharedConfig(accountId);
-
-    Assert.That(File.ReadAllText(sharedConfigPath), Is.EqualTo(other));
+    var local = KeyValue.LoadAsText(Path.Join(userData, "config", "localconfig.vdf"))!;
+    Assert.That(local["friends"]["Notifications_ShowMessage"].AsString(), Is.EqualTo("0"));
+    Assert.That(local["friends"]["Sounds_PlayMessage"].AsString(), Is.EqualTo("0"));
   }
 }

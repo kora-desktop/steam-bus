@@ -115,7 +115,6 @@ public class LoginUsersConfig
         }
 
         UpdateUserConfig(accountId);
-        UpdateUserSharedConfig(accountId);
     }
 
     public (KeyValue, string) GetUserConfig(string accountId)
@@ -158,51 +157,6 @@ public class LoginUsersConfig
         data["friends"]["Notifications_ShowIngame"] = new KeyValue("Notifications_ShowIngame", "0");
         data["friends"]["Notifications_EventsAndAnnouncements"] = new KeyValue("Notifications_EventsAndAnnouncements", "0");
         data["friends"]["ChatFlashMode"] = new KeyValue("ChatFlashMode", "0");
-
-        return data;
-    }
-
-    internal void UpdateUserSharedConfig(string accountId)
-    {
-        // Updates other user related config
-        var steamConfigDir = SteamConfig.GetConfigDirectory();
-        var userSharedConfigPath = Path.Join(steamConfigDir, "userdata", accountId, "7", "remote", "sharedconfig.vdf");
-        Disk.EnsureParentFolderExists(userSharedConfigPath);
-
-        if (!File.Exists(userSharedConfigPath))
-        {
-            var newSharedConfigData = UpdateUserSharedConfig(new KeyValue("UserRoamingConfigStore"));
-            newSharedConfigData.SaveToFileWithAtomicRename(userSharedConfigPath);
-            return;
-        }
-
-        // This is the user's roaming client config: change only our keys, and leave
-        // the file alone when it can't be read as one.
-        KeyValue? userSharedConfigData;
-        try
-        {
-            userSharedConfigData = KeyValue.LoadFromString(File.ReadAllText(userSharedConfigPath));
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"WARN: Leaving {userSharedConfigPath} untouched, it could not be read: {ex.Message}");
-            return;
-        }
-
-        if (userSharedConfigData == null || userSharedConfigData.Name != "UserRoamingConfigStore")
-        {
-            Console.WriteLine($"WARN: Leaving {userSharedConfigPath} untouched, it is not a UserRoamingConfigStore file");
-            return;
-        }
-
-        userSharedConfigData = UpdateUserSharedConfig(userSharedConfigData);
-        userSharedConfigData.SaveToFileWithAtomicRename(userSharedConfigPath);
-    }
-
-    private KeyValue UpdateUserSharedConfig(KeyValue data)
-    {
-        data["DisableAllToasts"] = new KeyValue("DisableAllToasts", "1");
-        data["DisableToastsInGame"] = new KeyValue("DisableToastsInGame", "1");
 
         return data;
     }
