@@ -201,6 +201,7 @@ public class SteamClientApp
 
         startInfo.EnvironmentVariables["DBUS_FATAL_WARNINGS"] = "0";
         startInfo.EnvironmentVariables["LANG"] = "C";
+        SilencePlayback(startInfo);
         process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
 
         process.OutputDataReceived += OnOutputDataReceived;
@@ -816,6 +817,19 @@ public class SteamClientApp
         {
             return false;
         }
+    }
+
+    // Nobody sees this client, so its toasts must not be heard either. Recording has to keep working: the
+    // client records the microphone for games that use Steam voice, so PulseAudio itself stays reachable.
+    internal static void SilencePlayback(ProcessStartInfo startInfo)
+    {
+        // A sink that does not exist, and no falling back to the default one: playback streams fail to open
+        startInfo.EnvironmentVariables["PULSE_SINK"] = "steambus-no-output";
+        startInfo.EnvironmentVariables["PULSE_PROP"] = "node.dont-fallback=true";
+        // Chromium falls back to ALSA when PulseAudio is down, SDL talks to PipeWire directly
+        startInfo.EnvironmentVariables["ALSA_CONFIG_PATH"] = "/dev/null";
+        startInfo.EnvironmentVariables["SDL_AUDIO_DRIVER"] = "dummy";
+        startInfo.EnvironmentVariables["SDL_AUDIODRIVER"] = "dummy";
     }
 
     public bool RunSteamShutdown()
