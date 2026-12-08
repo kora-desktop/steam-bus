@@ -1186,6 +1186,16 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
         return [];
       }
 
+      // A relaunch right after a quit keeps the client, or waits until the one shutting down has exited
+      await steamClientApp.WaitForPreviousClient();
+      // A client still logging in says it is ready itself, once Start has named the app
+      if (steamClientApp.running && steamClientApp.isLoggedIn && !steamClientApp.updating)
+      {
+        steamClientApp.forAppId = appIdString;
+        OnLaunchReady?.Invoke(appIdString);
+        return [];
+      }
+
       var logonDetails = session!.GetLogonDetails();
       if (!wantsOfflineMode && !steamClientApp.running) await BackUpSavesBeforeClientStart();
       await steamClientApp.Start(logonDetails.AccountID, appIdString, logonDetails.Username!, wantsOfflineMode);
@@ -1204,6 +1214,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   Task IPluginLibraryProvider.PostLaunchHookAsync(string appId)
   {
     Console.WriteLine($"Running post launch hook for appId:{appId}");
+    var shutdown = steamClientApp.RequestShutdown();
     _ = Task.Run(async () =>
     {
       try
@@ -1212,12 +1223,16 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
         if (accountId != null && ParseAppId(appId) is uint appIdVal)
         {
           // Wait for Steam to pick up game closing
-          await Task.Delay(500);
+          await Task.Delay(500, shutdown);
           // Check if the sync operation has been started
-          await steamClientApp.WaitForSteamCloud((uint)accountId, appIdVal, TimeSpan.FromSeconds(15));
+          await steamClientApp.WaitForSteamCloud((uint)accountId, appIdVal, TimeSpan.FromSeconds(15), shutdown);
         }
         // Send shutdown request
-        await steamClientApp.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(8));
+        await steamClientApp.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(8), shutdown);
+      }
+      catch (OperationCanceledException)
+      {
+        Console.WriteLine("A launch keeps the steam client running");
       }
       catch (Exception ex)
       {

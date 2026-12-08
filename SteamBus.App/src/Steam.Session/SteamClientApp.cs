@@ -17,6 +17,8 @@ public class SteamClientApp
     private static readonly TimeSpan STEAM_START_TIMEOUT = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan STEAM_UPDATE_RESTART_TIMEOUT = TimeSpan.FromMinutes(2);
     public static readonly TimeSpan STEAM_HEADLESS_SHUTDOWN_TIMEOUT = TimeSpan.FromSeconds(8);
+    // A quit's shutdown takes up to 8 s and then 5 s to stop what is left
+    internal TimeSpan PreviousClientExitTimeout { get; init; } = TimeSpan.FromSeconds(45);
 
     private const string COMMAND = "steam";
     private static string[] ARGUMENTS = [
@@ -62,6 +64,11 @@ public class SteamClientApp
     private TaskCompletionSource? runningTask;
     public TaskCompletionSource? readyTask { get; private set; }
     private TaskCompletionSource? endingTask;
+    // Completes once the client we started has exited and its state is reset
+    private TaskCompletionSource? clientExited;
+    // The shutdown a quit asked for, until it begins: a launch before then keeps the client
+    private CancellationTokenSource? pendingShutdown;
+    private readonly object shutdownLock = new();
     private Task? updateInstalledWatchdog;
     private readonly object updateLock = new();
     private bool waitForUi = true;
@@ -147,7 +154,7 @@ public class SteamClientApp
         this.forAppId = forAppId;
 
         if (startingTask != null) await startingTask.Task;
-        if (endingTask != null) await endingTask.Task;
+        await WaitForPreviousClient();
         if (running) return;
 
         this.waitForUi = waitForUi;
@@ -167,6 +174,7 @@ public class SteamClientApp
 
         startingTask = new();
         runningTask = new();
+        clientExited = new(TaskCreationOptions.RunContinuationsAsynchronously);
         updateStartedTask = new();
         updateEndedTask = new();
         updateInstalledWatchdog = null;
@@ -618,8 +626,6 @@ public class SteamClientApp
         }
 
         running = false;
-        endingTask?.TrySetResult();
-        endingTask = null;
         startingTask?.TrySetCanceled();
         startingTask = null;
         runningTask?.TrySetCanceled();
@@ -631,6 +637,51 @@ public class SteamClientApp
 
         AppDomain.CurrentDomain.ProcessExit -= OnMainProcessExit;
         Console.CancelKeyPress -= OnMainProcessExit;
+
+        // Last, and never inline: a launch waiting for this exit starts the next client, whose tasks the
+        // lines above would otherwise cancel
+        var exited = clientExited;
+        clientExited = null;
+        var ending = endingTask;
+        endingTask = null;
+        exited?.TrySetResult();
+        ending?.TrySetResult();
+    }
+
+    // A quit asks for the client to shut down once its cloud sync is done. A launch before that keeps it.
+    public CancellationToken RequestShutdown()
+    {
+        lock (shutdownLock)
+        {
+            pendingShutdown?.Cancel();
+            pendingShutdown = new();
+            return pendingShutdown.Token;
+        }
+    }
+
+    // A launch keeps a client whose shutdown has not begun, and waits for one that is shutting down
+    public async Task WaitForPreviousClient()
+    {
+        Task? ending;
+        lock (shutdownLock)
+        {
+            if (pendingShutdown != null) Console.WriteLine("Keeping the steam client a quit was about to shut down");
+            pendingShutdown?.Cancel();
+            pendingShutdown = null;
+            ending = endingTask?.Task;
+        }
+        if (ending == null) return;
+
+        Console.WriteLine("Waiting for the previous steam client to exit");
+        try
+        {
+            await ending.WaitAsync(PreviousClientExitTimeout);
+        }
+        catch (TimeoutException)
+        {
+            Console.WriteLine("The previous steam client did not exit");
+            throw DbusExceptionHelper.ThrowTimeout($"The previous Steam client did not exit within {PreviousClientExitTimeout.TotalSeconds:F0} s");
+        }
     }
 
     // A client killed while installing (exit 137) leaves its bootstrapper running, which still finishes the
@@ -707,49 +758,57 @@ public class SteamClientApp
         return false; // Timeout reached
     }
 
-    public async Task<bool> ShutdownSteamWithTimeoutAsync(TimeSpan timeout)
+    // cancel: a quit's shutdown request, which a launch cancels until the shutdown begins
+    public async Task<bool> ShutdownSteamWithTimeoutAsync(TimeSpan timeout, CancellationToken cancel = default)
     {
         if (startingTask != null) await startingTask.Task;
         if (endingTask != null) await endingTask.Task;
-        endingTask = new();
 
-        var processes = OwnClientProcesses();
-        if (RunSteamShutdown() && !await WaitForSteamProcessesToExitAsync(processes, timeout))
+        TaskCompletionSource ending;
+        lock (shutdownLock)
         {
+            if (cancel.IsCancellationRequested) return false;
+            if (pendingShutdown != null && pendingShutdown.Token == cancel) pendingShutdown = null;
+            ending = endingTask = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        try
+        {
+            // The client we started reports its exit after its state is reset, a launch waiting on this then finds it gone
+            var processes = OwnClientProcesses();
+            var exits = processes.Select(ExitOf).ToList();
+            if (clientExited != null) exits.Add(clientExited.Task);
+
+            if (!RunSteamShutdown() || await ExitedWithin(exits, timeout)) return false;
+
+            Console.WriteLine("Timed out waiting for steam client to exit");
             await ProcessUtils.TerminateProcessesGracefullyAsync(processes, TimeSpan.FromSeconds(5));
-            endingTask?.TrySetResult();
-            endingTask = null;
+            await ExitedWithin(exits, TimeSpan.FromSeconds(5));
             return true;
         }
-
-        endingTask?.TrySetResult();
-        endingTask = null;
-        return false;
-    }
-
-    async Task<bool> WaitForSteamProcessesToExitAsync(Process[] processes, TimeSpan timeout)
-    {
-        var stopwatch = Stopwatch.StartNew();
-
-        while (stopwatch.Elapsed < timeout)
+        finally
         {
-            // Check if any of our Steam processes are still running
-            bool steamRunning = processes.Any(IsAlive);
-
-            if (!steamRunning)
-            {
-                return true; // Steam has shut down
-            }
-
-            await Task.Delay(300);
+            ending.TrySetResult();
+            if (endingTask == ending) endingTask = null;
         }
-
-        Console.WriteLine("Timed out waiting for steam client to exit");
-
-        return false; // Timeout reached
     }
 
-    public async Task<bool> WaitForSteamCloud(uint userid, uint appid, TimeSpan timeout)
+    static Task ExitOf(Process process) => process.WaitForExitAsync().ContinueWith(_ => { }, TaskScheduler.Default);
+
+    internal static async Task<bool> ExitedWithin(IEnumerable<Task> exits, TimeSpan timeout)
+    {
+        try
+        {
+            await Task.WhenAll(exits).WaitAsync(timeout);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    public async Task<bool> WaitForSteamCloud(uint userid, uint appid, TimeSpan timeout, CancellationToken cancel = default)
     {
         bool steamRunning = OwnClientProcesses().Length > 0;
         if (!steamRunning)
@@ -771,7 +830,7 @@ public class SteamClientApp
                 Console.WriteLine("Remotecache file is in use");
             }
 
-            await Task.Delay(500);
+            await Task.Delay(500, cancel);
         }
         return false;
     }
