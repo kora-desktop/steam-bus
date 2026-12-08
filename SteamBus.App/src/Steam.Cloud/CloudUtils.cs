@@ -41,6 +41,19 @@ public class CloudUtils
     public static (List<string> Upload, List<string> Delete) PlanUpload(AnalisisResult analysis, IReadOnlyList<string>? deletes = null) =>
         (analysis.changedLocal.Select(file => file.GetRemotePath()).ToList(), deletes?.ToList() ?? []);
 
+    // Removes the saves the game deleted, in a batch of their own.
+    public static async Task<bool> DeleteAfterUploadsAsync(ICloudBatchApi api, uint appid, bool uploadsCommitted, IReadOnlyList<string> deletes)
+    {
+        if (deletes.Count == 0) return true;
+        var batch = await api.BeginAppUploadBatch(appid, [], [.. deletes]);
+        if (batch == null) return false;
+        var deleted = true;
+        foreach (var path in deletes)
+            if (await api.DeleteFileAsync(appid, path, batch.batch_id) == null) deleted = false;
+        var result = deleted ? EResult.OK : EResult.Fail;
+        return await api.CompleteAppUploadBatch(appid, batch.batch_id, (uint)result) != null && deleted;
+    }
+
     public static AnalisisResult AnalyzeSaves(CCloud_GetAppFileChangelist_Response changelist, Dictionary<string, RemoteCacheFile> remoteFiles, Dictionary<string, LocalFile> localFiles, ERemoteStoragePlatform platformToSync)
     {
         AnalisisResult res = new() { missingLocal = [], changedLocal = [] };

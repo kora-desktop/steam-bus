@@ -17,6 +17,13 @@ public interface ICloudFileApi
   Task<CCloud_ClientCommitFileUpload_Response?> CientCommitFileUpload(uint appid, bool transfer_succeeded, string filename, byte[] file_sha);
 }
 
+public interface ICloudBatchApi
+{
+  Task<CCloud_BeginAppUploadBatch_Response?> BeginAppUploadBatch(uint appid, string[] filesToUpload, string[] filesToDelete);
+  Task<CCloud_ClientDeleteFile_Response?> DeleteFileAsync(uint appid, string file, ulong batch_id);
+  Task<CCloud_CompleteAppUploadBatch_Response?> CompleteAppUploadBatch(uint appid, ulong batch_id, uint batch_eresult);
+}
+
 // Steam turned a cloud request down with this result.
 public class CloudRefusedException(string request, EResult result) : Exception($"{request} refused: {result}")
 {
@@ -31,7 +38,7 @@ public interface IRemoteFile
   public ulong UpdateTime { get; }
 }
 
-public class SteamCloud(SteamUnifiedMessages steamUnifiedMessages) : ICloudFileApi
+public class SteamCloud(SteamUnifiedMessages steamUnifiedMessages) : ICloudFileApi, ICloudBatchApi
 {
   // Handles requests to actual cloud
   private SteamKit2.Internal.Cloud unifiedCloud = steamUnifiedMessages.CreateService<SteamKit2.Internal.Cloud>();

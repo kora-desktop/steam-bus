@@ -190,4 +190,46 @@ public class LaunchRecordTests
     records.DownloadCompleted(Account, App, Paths);
     Assert.That(records.DownloadedFor(Account + 1, App), Is.Null);
   }
+
+  class FakeBatches : ICloudBatchApi
+  {
+    public List<string> Calls = [];
+
+    public Task<CCloud_BeginAppUploadBatch_Response?> BeginAppUploadBatch(uint appid, string[] filesToUpload, string[] filesToDelete)
+    {
+      Calls.Add($"begin upload={filesToUpload.Length} delete={filesToDelete.Length}");
+      return Task.FromResult<CCloud_BeginAppUploadBatch_Response?>(new() { batch_id = 7 });
+    }
+
+    public Task<CCloud_ClientDeleteFile_Response?> DeleteFileAsync(uint appid, string file, ulong batch_id)
+    {
+      Calls.Add($"delete {file}");
+      return Task.FromResult<CCloud_ClientDeleteFile_Response?>(new());
+    }
+
+    public Task<CCloud_CompleteAppUploadBatch_Response?> CompleteAppUploadBatch(uint appid, ulong batch_id, uint batch_eresult)
+    {
+      Calls.Add($"complete {(EResult)batch_eresult}");
+      return Task.FromResult<CCloud_CompleteAppUploadBatch_Response?>(new());
+    }
+  }
+
+  // A rename uploads save01 and deletes save00: if save01 did not arrive, save00 must stay.
+  [Test]
+  public async Task NoSaveIsDeletedWhenAnUploadOfTheSessionFailed()
+  {
+    var api = new FakeBatches();
+    var ok = await CloudUtils.DeleteAfterUploadsAsync(api, App, false, [Root + "save00"]);
+    Assert.That(api.Calls, Is.Empty);
+    Assert.That(ok, Is.True);
+  }
+
+  [Test]
+  public async Task RemovedSavesAreDeletedInTheirOwnBatchOnceTheUploadsCommitted()
+  {
+    var api = new FakeBatches();
+    var ok = await CloudUtils.DeleteAfterUploadsAsync(api, App, true, [Root + "save00"]);
+    Assert.That(api.Calls, Is.EqualTo(new[] { "begin upload=0 delete=1", $"delete {Root}save00", "complete OK" }));
+    Assert.That(ok, Is.True);
+  }
 }
