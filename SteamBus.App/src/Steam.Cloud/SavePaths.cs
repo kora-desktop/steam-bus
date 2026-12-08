@@ -11,7 +11,8 @@ public static class SavePaths
   // locations are unknown, and an empty answer would let Playserve drop a pending save upload.
   public static CloudPathObject[] ResolveKnown(uint appId, KeyValue? appInfo, string platform, SteamID steamId, string? installedPath)
   {
-    if (appInfo == null) return [];
+    if (appInfo == null || !SteamSession.HasFullInfo(appId, appInfo))
+      throw DbusExceptionHelper.ThrowContentNotFound($"Steam's app info for {appId} is not available, so its save locations are unknown");
     return Resolve(appId, appInfo, platform, steamId, installedPath);
   }
 
