@@ -68,10 +68,10 @@ public class ClientStartTests
     Directory.Delete(scratch, recursive: true);
   }
 
-  static async Task<SteamClientApp> CreateApp(string? shm = null)
+  static async Task<SteamClientApp> CreateApp(ClientSharedMemory? sharedMemory = null)
   {
     var tools = Directory.CreateDirectory(Path.Join(BaseDirectory.DataHome, "steambus", "tools")).FullName;
-    return new SteamClientApp(new DisplayManager(startHeadless: false), await DepotConfigStore.CreateAsync([]), await DepotConfigStore.CreateAsync([tools])) { SharedMemory = new ClientSharedMemory(shm) };
+    return new SteamClientApp(new DisplayManager(startHeadless: false), await DepotConfigStore.CreateAsync([]), await DepotConfigStore.CreateAsync([tools])) { SharedMemory = sharedMemory ?? new() };
   }
 
   // The start waits for the client to run, a missing line would keep it for the 60 s start timeout
@@ -120,7 +120,11 @@ public class ClientStartTests
     File.WriteAllBytes(left, new byte[16]);
     Environment.SetEnvironmentVariable("FAKE_SHM", shm);
 
-    var app = await CreateApp(shm);
+    // Only this test's processes: an unreadable one elsewhere on the machine would rightly stop the cleanup
+    var proc = Directory.CreateDirectory(Path.Join(scratch, "proc")).FullName;
+    File.CreateSymbolicLink(Path.Join(proc, "self"), "/proc/self");
+    File.CreateSymbolicLink(Path.Join(proc, Environment.ProcessId.ToString()), $"/proc/{Environment.ProcessId}");
+    var app = await CreateApp(new ClientSharedMemory(shm, proc));
     try
     {
       await app.Start(0, "", "", offlineMode: false, waitForUi: false).WaitAsync(TimeSpan.FromSeconds(20));
@@ -136,6 +140,28 @@ public class ClientStartTests
     while ((app.running || Directory.GetFiles(shm, segments).Length > 0) && DateTime.UtcNow < deadline)
       await Task.Delay(100);
     Assert.That(Directory.GetFiles(shm, segments), Is.Empty, "the exit removes the segment the client left");
+  }
+
+  sealed class BrokenSharedMemory : ClientSharedMemory
+  {
+    public override int RemoveOrphans() => throw new InvalidOperationException("broken");
+  }
+
+  // The exit runs from the process's Exited event, where an exception would end SteamBus
+  [Test, Timeout(60_000)]
+  public async Task AFailedCleanupEndsNeitherTheStartNorTheExit()
+  {
+    var app = await CreateApp(new BrokenSharedMemory());
+    try
+    {
+      await app.Start(0, "", "", offlineMode: false, waitForUi: false).WaitAsync(TimeSpan.FromSeconds(20));
+      Assert.That(app.running, Is.True);
+    }
+    finally
+    {
+      await app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(10));
+    }
+    Assert.DoesNotThrow(() => app.OnClientExited(0));
   }
 
   [Test]

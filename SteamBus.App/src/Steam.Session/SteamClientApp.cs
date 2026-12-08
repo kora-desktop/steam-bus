@@ -167,7 +167,7 @@ public class SteamClientApp
         }
 
         // Segments the clients before this one left behind, while none of ours runs
-        SharedMemory.RemoveOrphans();
+        RemoveLeftSharedMemory();
 
         startingTask = new();
         runningTask = new();
@@ -634,10 +634,23 @@ public class SteamClientApp
         updateStartedTask = null;
 
         // Its web helper can outlive it for a moment, the next start removes what that one still held
-        SharedMemory.RemoveOrphans();
+        RemoveLeftSharedMemory();
 
         AppDomain.CurrentDomain.ProcessExit -= OnMainProcessExit;
         Console.CancelKeyPress -= OnMainProcessExit;
+    }
+
+    // Runs from the client's exit event too, where an exception would end SteamBus
+    void RemoveLeftSharedMemory()
+    {
+        try
+        {
+            SharedMemory.RemoveOrphans();
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine($"Could not remove the Steam client's shared memory: {e}");
+        }
     }
 
     // A client killed while installing (exit 137) leaves its bootstrapper running, which still finishes the

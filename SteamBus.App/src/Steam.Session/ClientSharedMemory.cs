@@ -11,22 +11,23 @@ public class ClientSharedMemory
     readonly string directory;
     readonly string procDirectory;
     readonly string prefix;
+    readonly uint uid;
 
     public ClientSharedMemory(string? directory = null, string procDirectory = "/proc")
     {
         this.directory = directory ?? DefaultDirectory;
         this.procDirectory = procDirectory;
-        prefix = $"u{getuid()}-Shm_";
+        uid = getuid();
+        prefix = $"u{uid}-Shm_";
     }
 
     // Removes this user's client segments that no live process has open or mapped, and returns how many.
     // A segment is matched by device and inode, so a process in another mount namespace, such as a game in
     // Steam's container, still holds its segments.
-    public int RemoveOrphans()
+    public virtual int RemoveOrphans()
     {
         // Listed before the scan: a segment made after it is not a candidate, one made before it is open
         // or mapped by its maker by the time the scan reads that process.
-        var uid = getuid();
         var candidates = new List<(string Path, FileId Id, long Size)>();
         try
         {
@@ -38,7 +39,14 @@ public class ClientSharedMemory
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         if (candidates.Count == 0) return 0;
 
-        var held = HeldFiles();
+        var (held, unreadable) = Scan();
+        if (unreadable.Count > 0)
+        {
+            var names = string.Join(", ", unreadable.Select(p => $"{p.Pid} {p.Name}"));
+            Console.WriteLine($"Kept {candidates.Count} Steam client shared memory segments: cannot see what these processes hold: {names}");
+            return 0;
+        }
+
         int removed = 0;
         long bytes = 0;
         foreach (var (path, id, size) in candidates)
@@ -58,43 +66,127 @@ public class ClientSharedMemory
         return removed;
     }
 
-    // Files every process we can read has mapped or open. Another user's processes are unreadable, but
-    // Steam, its web helper and its games all run as the user whose segments these are.
-    HashSet<FileId> HeldFiles()
+    // The segments our processes have mapped or open, and the processes that may hold one but whose maps or
+    // fds we cannot read. The kernel hides those of a process that is not dumpable, such as a sandboxed
+    // web helper or a game with anti-cheat, so such a process counts unless it is clearly not Steam's.
+    // Another user's processes are not read: Steam, its web helper and its games run as the segments' owner.
+    (HashSet<FileId> Held, List<ProcessInfo> Unreadable) Scan()
     {
         var held = new HashSet<FileId>();
-        IEnumerable<string> processes;
+        var unreadable = new List<ProcessInfo>();
+        List<ProcessInfo> processes;
         try
         {
-            processes = Directory.EnumerateDirectories(procDirectory).Where(d => int.TryParse(Path.GetFileName(d), out _)).ToList();
+            processes = Directory.EnumerateDirectories(procDirectory)
+                .Select(d => int.TryParse(Path.GetFileName(d), out var pid) ? Read(pid) : null)
+                .OfType<ProcessInfo>().ToList();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            return held;
+            return (held, [new ProcessInfo(0, "(process list)", 0, 0, false, "", "")]);
         }
 
+        var byPid = processes.ToDictionary(p => p.Pid);
+        var ourGroup = ReadText(Path.Join(procDirectory, "self", "cgroup"));
+        // What started SteamBus, such as a sandbox around it, holds none of Steam's segments
+        var ancestors = new HashSet<int>();
+        for (var p = byPid.GetValueOrDefault(Environment.ProcessId); p != null && ancestors.Add(p.ParentPid); p = byPid.GetValueOrDefault(p.ParentPid)) { }
         foreach (var process in processes)
         {
+            // Another user's process, or a zombie, which has no memory and no files left
+            if (process.Uid != uid || process.Zombie) continue;
+
+            var readable = true;
             try
             {
-                foreach (var line in File.ReadLines(Path.Join(process, "maps")))
+                foreach (var line in File.ReadLines(Path.Join(procDirectory, process.Pid.ToString(), "maps")))
                 {
                     if (MappedFile(line) is { } id) held.Add(id);
                 }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            catch (UnauthorizedAccessException) { readable = false; }
+            catch (IOException) { }
 
             try
             {
-                foreach (var fd in Directory.EnumerateFileSystemEntries(Path.Join(process, "fd")))
+                foreach (var fd in Directory.EnumerateFileSystemEntries(Path.Join(procDirectory, process.Pid.ToString(), "fd")))
                 {
-                    if (Stat(fd, follow: true) is { } stat) held.Add(stat.Id);
+                    if (OpenSegment(fd) is { } id) held.Add(id);
                 }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            catch (UnauthorizedAccessException) { readable = false; }
+            catch (IOException) { }
+
+            if (!readable && !ancestors.Contains(process.Pid) && MayBeSteams(process, byPid, ourGroup)) unreadable.Add(process);
         }
 
-        return held;
+        return (held, unreadable);
+    }
+
+    // Steam's processes and games run in SteamBus's own cgroup on GameOS, and their command lines name Steam,
+    // which a game's does through its steamapps path. A process counts when it or a parent does either.
+    static bool MayBeSteams(ProcessInfo process, Dictionary<int, ProcessInfo> byPid, string? ourGroup)
+    {
+        var seen = new HashSet<int>();
+        for (ProcessInfo? p = process; p != null && seen.Add(p.Pid); p = byPid.GetValueOrDefault(p.ParentPid))
+        {
+            if (ourGroup != null && p.Group == ourGroup) return true;
+            if (p.Name.Contains("steam", StringComparison.OrdinalIgnoreCase) ||
+                p.CommandLine.Contains("steam", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    // status, comm, cmdline and cgroup stay readable for a process that is not dumpable
+    ProcessInfo? Read(int pid)
+    {
+        var dir = Path.Join(procDirectory, pid.ToString());
+        if (ReadText(Path.Join(dir, "status")) is not { } status) return null;
+        uint? realUid = null;
+        int parent = 0;
+        bool zombie = false;
+        foreach (var line in status.Split('\n'))
+        {
+            var fields = line.Split((char[])['\t', ' '], StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length < 2) continue;
+            if (fields[0] == "Uid:" && uint.TryParse(fields[1], out var u)) realUid = u;
+            else if (fields[0] == "PPid:") int.TryParse(fields[1], out parent);
+            else if (fields[0] == "State:") zombie = fields[1] is "Z" or "X";
+        }
+        if (realUid is not { } owner) return null;
+        var name = ReadText(Path.Join(dir, "comm"))?.Trim() ?? "";
+        var commandLine = ReadText(Path.Join(dir, "cmdline"))?.Replace('\0', ' ') ?? "";
+        return new ProcessInfo(pid, name, parent, owner, zombie, commandLine, ReadText(Path.Join(dir, "cgroup")) ?? "");
+    }
+
+    static string? ReadText(string path)
+    {
+        try
+        {
+            return File.ReadAllText(path);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    // Only an fd whose target is named like a segment is looked at. Reading the link touches no filesystem,
+    // and the stat uses cached attributes, so a dead network or FUSE mount cannot stall a client start.
+    FileId? OpenSegment(string fd)
+    {
+        string? target;
+        try
+        {
+            target = new FileInfo(fd).LinkTarget;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+        if (target == null || !Path.GetFileName(target).StartsWith(prefix, StringComparison.Ordinal)) return null;
+        return Stat(fd, follow: true)?.Id;
     }
 
     // A line of /proc/<pid>/maps: address, permissions, offset, device as hex major:minor, inode, path
@@ -115,8 +207,11 @@ public class ClientSharedMemory
 
     internal readonly record struct FileStat(FileId Id, uint Uid, long Size);
 
+    internal record ProcessInfo(int Pid, string Name, int ParentPid, uint Uid, bool Zombie, string CommandLine, string Group);
+
     const int AT_FDCWD = -100;
     const int AT_SYMLINK_NOFOLLOW = 0x100;
+    const int AT_STATX_DONT_SYNC = 0x4000;
     const uint STATX_UID = 0x8;
     const uint STATX_INO = 0x100;
     const uint STATX_SIZE = 0x200;
@@ -125,7 +220,8 @@ public class ClientSharedMemory
     internal static FileStat? Stat(string path, bool follow)
     {
         var buffer = new byte[256];
-        if (statx(AT_FDCWD, path, follow ? 0 : AT_SYMLINK_NOFOLLOW, STATX_UID | STATX_INO | STATX_SIZE, buffer) != 0) return null;
+        var flags = AT_STATX_DONT_SYNC | (follow ? 0 : AT_SYMLINK_NOFOLLOW);
+        if (statx(AT_FDCWD, path, flags, STATX_UID | STATX_INO | STATX_SIZE, buffer) != 0) return null;
         var uid = BitConverter.ToUInt32(buffer, 20);
         var inode = BitConverter.ToUInt64(buffer, 32);
         var size = BitConverter.ToInt64(buffer, 40);
@@ -134,10 +230,10 @@ public class ClientSharedMemory
         return new FileStat(new FileId(major, minor, inode), uid, size);
     }
 
+    internal static uint UserId() => getuid();
+
     [DllImport("libc", SetLastError = true)]
     static extern int statx(int dirfd, string pathname, int flags, uint mask, [Out] byte[] statxbuf);
-
-    internal static uint UserId() => getuid();
 
     [DllImport("libc")]
     static extern uint getuid();
