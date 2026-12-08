@@ -35,6 +35,12 @@ public class CloudUtils
         public ulong remote;
     }
 
+    // The cloud paths an upload batch sends and the ones it removes from Steam Cloud. It removes none:
+    // a file missing here is as often a save that never downloaded (a fresh install, a failed or
+    // pending download) as one the game deleted, and removing it loses the only copy.
+    public static (List<string> Upload, List<string> Delete) PlanUpload(AnalisisResult analysis) =>
+        (analysis.changedLocal.Select(file => file.GetRemotePath()).ToList(), []);
+
     public static AnalisisResult AnalyzeSaves(CCloud_GetAppFileChangelist_Response changelist, Dictionary<string, RemoteCacheFile> remoteFiles, Dictionary<string, LocalFile> localFiles, ERemoteStoragePlatform platformToSync)
     {
         AnalisisResult res = new() { missingLocal = [], changedLocal = [] };

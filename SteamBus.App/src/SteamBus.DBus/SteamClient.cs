@@ -2219,7 +2219,9 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       Console.WriteLine("Focefully uploading files");
     }
     Console.WriteLine("Before upload analysis: Changed locally: {0} Missing local: {1}", analysis.changedLocal.Count, analysis.missingLocal.Count);
-    if (analysis.changedLocal.Count == 0 && analysis.missingLocal.Count == 0)
+    if (analysis.missingLocal.Count > 0)
+      Console.WriteLine("Keeping {0} cloud files that are not on this device", analysis.missingLocal.Count);
+    if (analysis.changedLocal.Count == 0)
     {
       Console.WriteLine("Nothing to do");
       await CloudSyncCompletion.CompleteUploadAsync(appid, null, () => Task.FromResult(true), () => { },
@@ -2227,16 +2229,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       return;
     }
     // Begin upload
-    List<string> filesToUpload = [];
-    List<string> filesToDelete = [];
-    foreach (var file in analysis.changedLocal)
-    {
-      filesToUpload.Add(file.GetRemotePath());
-    }
-    foreach (var file in analysis.missingLocal)
-    {
-      filesToDelete.Add(file.GetRemotePath());
-    }
+    var (filesToUpload, filesToDelete) = CloudUtils.PlanUpload(analysis);
 
     var uploadData = await this.session.steamCloud.BeginAppUploadBatch(appidParsed, [.. filesToUpload], [.. filesToDelete]);
     if (uploadData == null)
@@ -2305,11 +2298,11 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
         currentError = CloudSyncCompletion.FileError(exception, currentError, SyncState.Upload);
       }
     }
-    foreach (var file in analysis.missingLocal)
+    foreach (var path in filesToDelete)
     {
-      cachedFiles.TryGetValue(file.GetRemotePath(), out var uploadFile);
+      cachedFiles.TryGetValue(path, out var uploadFile);
       if (uploadFile == null) continue;
-      var delRes = await this.session.steamCloud.DeleteFileAsync(appidParsed, file.GetRemotePath(), uploadData.batch_id);
+      var delRes = await this.session.steamCloud.DeleteFileAsync(appidParsed, path, uploadData.batch_id);
       if (delRes == null)
       {
         Console.WriteLine("Failed to call delete on a file");
