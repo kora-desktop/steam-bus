@@ -98,4 +98,60 @@ public class SavePathsTests
     var transform = "\"0\" { \"find\" \"\" \"replace\" \"x\" }";
     Assert.That(Save(AppInfo("Studio/Game", OverrideWith(transform))).path, Is.EqualTo(Data("Studio/Game")));
   }
+
+  // What Steam gives an account that may not see the app in full: no name, no ufs section.
+  static KeyValue PublicOnly() => KeyValue.LoadFromString($$"""
+    "appinfo"
+    {
+      "appid" "{{App}}"
+      "public_only" "1"
+    }
+    """)!;
+
+  static KeyValue Full(string ufs) => KeyValue.LoadFromString($$"""
+    "appinfo"
+    {
+      "appid" "{{App}}"
+      "common" { "name" "A game" "type" "Game" }
+      {{ufs}}
+    }
+    """)!;
+
+  static Tmds.DBus.DBusException? ResolveError(KeyValue? appInfo)
+  {
+    try
+    {
+      SavePaths.ResolveKnown(App, appInfo, "linux", Account, null);
+      return null;
+    }
+    catch (Tmds.DBus.DBusException e)
+    {
+      return e;
+    }
+  }
+
+  [Test]
+  public void AppInfoThatDidNotLoadIsAnErrorNotAGameWithoutCloud()
+  {
+    Assert.That(ResolveError(null)?.ErrorName, Is.EqualTo(DbusErrors.ContentNotFound));
+  }
+
+  [Test]
+  public void PublicOnlyAppInfoIsAnErrorNotAGameWithoutCloud()
+  {
+    Assert.That(ResolveError(PublicOnly())?.ErrorName, Is.EqualTo(DbusErrors.ContentNotFound));
+  }
+
+  [Test]
+  public void AGameSteamSaysHasNoCloudHasNoSavePaths()
+  {
+    Assert.That(SavePaths.ResolveKnown(App, Full(""), "linux", Account, null), Is.Empty);
+    Assert.That(SavePaths.ResolveKnown(App, Full("\"ufs\" { \"maxnumfiles\" \"0\" }"), "linux", Account, null), Is.Empty);
+  }
+
+  [Test]
+  public void AGameWithCloudHasItsSavePaths()
+  {
+    Assert.That(SavePaths.ResolveKnown(App, Full("\"ufs\" { \"maxnumfiles\" \"100\" }"), "linux", Account, null), Is.Not.Empty);
+  }
 }

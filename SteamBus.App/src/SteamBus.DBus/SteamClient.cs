@@ -1995,16 +1995,16 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     if (ParseAppId(appIdString) is not uint appId) throw DbusExceptionHelper.ThrowInvalidAppId();
     if (!await EnsureConnected()) throw DbusExceptionHelper.ThrowNotLoggedIn();
     await session!.RequestAppInfo(appId, false);
+    // A cached public_only answer has no ufs section: ask Steam again before deciding.
+    if (!session.AppInfo.TryGetValue(appId, out var appInfo) || appInfo == null || !SteamSession.HasFullInfo(appId, appInfo))
+    {
+      await session.RequestAppInfo(appId, true);
+      session.AppInfo.TryGetValue(appId, out appInfo);
+    }
 
     Console.WriteLine("Getting paths for {0}", appId);
-    var appInfo = this.session.AppInfo[appId];
-    if (appInfo == null)
-    {
-      Console.WriteLine("Unable to load appInfo");
-      return [];
-    }
     var installedInfo = depotConfigStore.GetInstalledAppInfo(appId);
-    var results = SavePaths.Resolve(appId, appInfo, platform, this.session!.SteamUser!.SteamID!, installedInfo?.Info.InstalledPath);
+    var results = SavePaths.ResolveKnown(appId, appInfo, platform, this.session!.SteamUser!.SteamID!, installedInfo?.Info.InstalledPath);
     if (results.Length == 0) Console.WriteLine("Steam Cloud is not configured for this game.");
     return results;
   }

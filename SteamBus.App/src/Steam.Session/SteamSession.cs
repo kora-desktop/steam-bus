@@ -1777,7 +1777,7 @@ public class SteamSession : IDisposable
     return appInfo;
   }
 
-  static bool HasFullInfo(uint appId, KeyValue appInfo) => IsListed(GetProviderItem(appId.ToString(), appInfo));
+  internal static bool HasFullInfo(uint appId, KeyValue appInfo) => IsListed(GetProviderItem(appId.ToString(), appInfo));
 
   internal void SetProviderItem(uint appId, KeyValue appInfo)
   {

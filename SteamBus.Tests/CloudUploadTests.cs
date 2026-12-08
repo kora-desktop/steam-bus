@@ -13,7 +13,7 @@ public class CloudUploadTests
 {
   const uint App = 2183900;
 
-  class FakeUploadApi(EResult begin = EResult.OK) : ICloudFileApi
+  class FakeUploadApi(EResult begin = EResult.OK, uint blockSize = uint.MaxValue) : ICloudFileApi
   {
     public List<(string File, bool Succeeded)> Commits = [];
 
@@ -21,25 +21,31 @@ public class CloudUploadTests
     {
       if (begin != EResult.OK) throw new CloudRefusedException("ClientBeginFileUpload", begin);
       var response = new CCloud_ClientBeginFileUpload_Response();
-      var block = new ClientCloudFileUploadBlockDetails
+      uint offset = 0;
+      do
       {
-        url_host = "cloud.invalid",
-        url_path = "/save",
-        use_https = true,
-        http_method = (int)EHTTPMethod.PUT,
-        block_offset = 0,
-        block_length = file_size,
-      };
-      // The headers Steam sends for Google Cloud Storage, as seen on 2026-10-20.
-      foreach (var (name, value) in new[]
-      {
-        ("Content-Length", file_size.ToString()),
-        ("Content-Type", "application/octet-stream"),
-        ("Content-Disposition", $"inline; filename*=UTF-8''{Path.GetFileName(filename)};"),
-        ("x-goog-content-length-range", $"{file_size},{file_size}"),
-      })
-        block.request_headers.Add(new ClientCloudFileUploadBlockDetails.HTTPHeaders { name = name, value = value });
-      response.block_requests.Add(block);
+        var length = Math.Min(blockSize, file_size - offset);
+        var block = new ClientCloudFileUploadBlockDetails
+        {
+          url_host = "cloud.invalid",
+          url_path = "/save",
+          use_https = true,
+          http_method = (int)EHTTPMethod.PUT,
+          block_offset = offset,
+          block_length = length,
+        };
+        // The headers Steam sends for Google Cloud Storage, as seen on 2026-10-20.
+        foreach (var (name, value) in new[]
+        {
+          ("Content-Length", length.ToString()),
+          ("Content-Type", "application/octet-stream"),
+          ("Content-Disposition", $"inline; filename*=UTF-8''{Path.GetFileName(filename)};"),
+          ("x-goog-content-length-range", $"{length},{length}"),
+        })
+          block.request_headers.Add(new ClientCloudFileUploadBlockDetails.HTTPHeaders { name = name, value = value });
+        response.block_requests.Add(block);
+        offset += length;
+      } while (offset < file_size);
       return Task.FromResult(response);
     }
 
@@ -61,12 +67,14 @@ public class CloudUploadTests
     public int Puts;
     public HttpRequestMessage? Last;
     public byte[] Body = [];
+    public List<byte[]> Bodies = [];
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
       Puts++;
       Last = request;
       Body = request.Content == null ? [] : await request.Content.ReadAsByteArrayAsync(cancellationToken);
+      Bodies.Add(Body);
       return new HttpResponseMessage(status);
     }
   }
@@ -159,6 +167,35 @@ public class CloudUploadTests
     Assert.That(storage.Last.Headers.GetValues("x-goog-content-length-range").Single(), Is.EqualTo("8,8"));
   }
 
+  // Noita leaves empty marker files in its save folders. Storage checks the signed Content-Type,
+  // so a PUT without it was refused with 403 on every sync.
+  [Test]
+  public async Task AnEmptySaveIsSentWithSteamsContentHeaders()
+  {
+    var (file, path) = Save("");
+    var storage = new Storage(HttpStatusCode.OK);
+    var api = new FakeUploadApi();
+    var (_, error) = await CloudUtils.UploadFileAsync(App, file, path, 1, new SemaphoreSlim(1), new HttpClient(storage), api);
+    Assert.That(error, Is.Null);
+    Assert.That(storage.Puts, Is.EqualTo(1));
+    Assert.That(storage.Last!.Content, Is.Not.Null);
+    var content = storage.Last.Content!.Headers;
+    Assert.That(content.GetValues("Content-Type").Single(), Is.EqualTo("application/octet-stream"));
+    Assert.That(content.GetValues("Content-Disposition").Single(), Is.EqualTo("inline; filename*=UTF-8''story_progression.cfg;"));
+    Assert.That(content.ContentLength, Is.EqualTo(0));
+    Assert.That(api.Commits.Single().Succeeded, Is.True);
+  }
+
+  [Test]
+  public async Task EachBlockSendsOnlyItsOwnBytes()
+  {
+    var (file, path) = Save("progress");
+    var storage = new Storage(HttpStatusCode.OK);
+    var (_, error) = await CloudUtils.UploadFileAsync(App, file, path, 1, new SemaphoreSlim(1), new HttpClient(storage), new FakeUploadApi(blockSize: 5));
+    Assert.That(error, Is.Null);
+    Assert.That(storage.Bodies, Is.EqualTo(new[] { "progr"u8.ToArray(), "ess"u8.ToArray() }));
+  }
+
   [Test]
   public async Task AFileSteamRefusesIsReportedAsBusyAndNothingIsSent()
   {
@@ -211,5 +248,24 @@ public class CloudUploadTests
     Assert.That(e!.ErrorName, Is.EqualTo(DbusErrors.CloudBusy));
     Assert.That(persisted, Is.False);
     Assert.That(failures.Single().SyncState, Is.EqualTo((uint)SyncState.Download));
+  }
+
+  // Steam's client does not see an empty file as a save: its pattern search skips it and it forgets any
+  // cloud entry for one, so uploading it would send it again on every quit.
+  [Test]
+  public void AnEmptySaveIsNotPlannedForUpload()
+  {
+    var empty = Path.Join(dir, "DONT PLACE ANY FILES HERE");
+    File.WriteAllBytes(empty, []);
+    var save = Path.Join(dir, "world.bin");
+    File.WriteAllText(save, "progress");
+    var local = new Dictionary<string, LocalFile>();
+    foreach (var path in new[] { empty, save })
+    {
+      var file = new LocalFile(path, Path.GetFileName(path), "%WinAppDataLocalLow%Studio/", ERemoteStoragePlatform.All);
+      local[file.GetRemotePath()] = file;
+    }
+    var analysis = CloudUtils.AnalyzeSaves(new CCloud_GetAppFileChangelist_Response(), [], local, ERemoteStoragePlatform.All);
+    Assert.That(analysis.changedLocal.Select(file => file.RelativePath), Is.EqualTo(new[] { "world.bin" }));
   }
 }
