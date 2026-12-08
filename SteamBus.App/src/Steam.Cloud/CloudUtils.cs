@@ -35,6 +35,11 @@ public class CloudUtils
         public ulong remote;
     }
 
+    // The cloud paths an upload batch sends and the ones it removes from Steam Cloud.
+    public static (List<string> Upload, List<string> Delete) PlanUpload(AnalisisResult analysis) =>
+        (analysis.changedLocal.Select(file => file.GetRemotePath()).ToList(),
+         analysis.missingLocal.Select(file => file.GetRemotePath()).ToList());
+
     public static AnalisisResult AnalyzeSaves(CCloud_GetAppFileChangelist_Response changelist, Dictionary<string, RemoteCacheFile> remoteFiles, Dictionary<string, LocalFile> localFiles, ERemoteStoragePlatform platformToSync)
     {
         AnalisisResult res = new() { missingLocal = [], changedLocal = [] };
