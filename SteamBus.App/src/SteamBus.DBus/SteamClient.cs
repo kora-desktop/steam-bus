@@ -103,6 +103,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   public event Action<CloudSyncProgress>? OnCloudSaveSyncProgressed;
   public event Action<CloudSyncFailure>? OnCloudSyncFailed;
   private readonly SaveBackup saveBackup = new(SaveBackup.DefaultRoot());
+  private readonly LaunchRecords launchRecords = new();
 
   private SteamClientApp steamClientApp;
   // Starts of the client one setup makes before it gives up on a client that keeps exiting mid-update
@@ -993,6 +994,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
 
     if (!await EnsureConnected()) throw DbusExceptionHelper.ThrowNotLoggedIn();
     if (ParseAppId(appIdString) is not uint appId) throw DbusExceptionHelper.ThrowInvalidAppId();
+    launchRecords.Forget(appId);
     if (fetchingSteamClientData != null) await fetchingSteamClientData.Task;
 
     // Create a content downloader for the given app
@@ -1023,6 +1025,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     Console.WriteLine($"Uninstalling app: {appIdString}");
     if (ParseAppId(appIdString) is not uint appId) throw DbusExceptionHelper.ThrowInvalidAppId();
     depotConfigStore.RemoveInstalledApp(appId);
+    launchRecords.Forget(appId);
     return Task.CompletedTask;
   }
 
@@ -1171,6 +1174,9 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       }
     }
 
+    var launchRecord = wantsOfflineMode ? null : TakeLaunchRecord(appId);
+    if (wantsOfflineMode) launchRecords.Forget(appId);
+
     session!.UpdateConfigFiles(wantsOfflineMode);
 
     try
@@ -1183,6 +1189,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
         if (!steamClientApp.isLoggedIn && steamClientApp.readyTask != null) await steamClientApp.readyTask.Task;
         steamClientApp.forAppId = appIdString;
         OnLaunchReady?.Invoke(appIdString);
+        RecordLaunch(appId, launchRecord);
         return [];
       }
 
@@ -1208,6 +1215,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       throw;
     }
 
+    RecordLaunch(appId, launchRecord);
     return [];
   }
 
@@ -1716,6 +1724,37 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     });
   }
 
+  // The saves that hold the cloud's copy as the game starts, when a complete download came right before.
+  LaunchRecord? TakeLaunchRecord(uint appId)
+  {
+    var account = session?.SteamUser?.SteamID?.AccountID;
+    if (account == null) return null;
+    var paths = launchRecords.DownloadedFor(account.Value, appId);
+    if (paths == null)
+    {
+      Console.WriteLine("No complete save download before this launch of {0}, its upload deletes nothing", appId);
+      return null;
+    }
+    try
+    {
+      var record = LaunchRecord.Take(Steam.Cloud.SteamCloud.MapFilePaths(paths), new RemoteCache(account.Value, appId).MapRemoteCacheFiles());
+      Console.WriteLine("Launch record for {0}: {1} saves match the cloud", appId, record.Synced.Count);
+      return record;
+    }
+    catch (Exception exception)
+    {
+      Console.Error.WriteLine($"No launch record for {appId}, its upload deletes nothing: {exception}");
+      return null;
+    }
+  }
+
+  void RecordLaunch(uint appId, LaunchRecord? record)
+  {
+    var account = session?.SteamUser?.SteamID?.AccountID;
+    if (account == null) launchRecords.Forget(appId);
+    else launchRecords.Launched(account.Value, appId, record);
+  }
+
   // A signed-in client may sync any game's saves down from the cloud without asking, so copy what is on disk first
   async Task BackUpSavesBeforeClientStart()
   {
@@ -2035,6 +2074,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   async Task CloudSaveDownloadAsync(string appIdString, string platform, bool force, CloudPathObject[] paths)
   {
     if (ParseAppId(appIdString) is not uint appidParsed) throw DbusExceptionHelper.ThrowInvalidAppId();
+    launchRecords.DownloadStarted(appidParsed);
     if (!await EnsureConnected()) throw DbusExceptionHelper.ThrowNotLoggedIn();
     if (!isOnline) throw DbusExceptionHelper.ThrowNotOnline();
     if (this.session?.steamCloud == null)
@@ -2066,6 +2106,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       Console.WriteLine("files are synced");
       await CloudSyncCompletion.CompleteDownloadAsync(appIdString, null, () => { },
         progress => OnCloudSaveSyncProgressed?.Invoke(progress), failure => OnCloudSyncFailed?.Invoke(failure));
+      launchRecords.DownloadCompleted(this.session.SteamUser.SteamID.AccountID, appidParsed, paths);
       return;
     }
 
@@ -2152,6 +2193,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       () => WriteAutocloud(paths),
       progress => OnCloudSaveSyncProgressed?.Invoke(progress),
       failure => OnCloudSyncFailed?.Invoke(failure));
+    launchRecords.DownloadCompleted(this.session.SteamUser.SteamID.AccountID, appidParsed, paths);
     Console.WriteLine("Download complete");
   }
 
@@ -2219,9 +2261,16 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       Console.WriteLine("Focefully uploading files");
     }
     Console.WriteLine("Before upload analysis: Changed locally: {0} Missing local: {1}", analysis.changedLocal.Count, analysis.missingLocal.Count);
-    if (analysis.missingLocal.Count > 0)
-      Console.WriteLine("Keeping {0} cloud files that are not on this device", analysis.missingLocal.Count);
-    if (analysis.changedLocal.Count == 0)
+    var launchRecord = launchRecords.TakeForUpload(this.session.SteamUser.SteamID.AccountID, appidParsed);
+    var cloudChanged = changelist.ShouldSerializecurrent_change_number() && changelist.current_change_number != changeNumber;
+    var (deletes, refused) = LaunchRecord.Deletes(launchRecord, localFiles, cachedFiles, cloudChanged);
+    if (deletes.Count > 0)
+      Console.WriteLine("Deleting {0} cloud files the game removed during the session", deletes.Count);
+    if (refused != null && analysis.missingLocal.Count > 0)
+      Console.WriteLine("Keeping {0} cloud files that are not on this device: {1}", analysis.missingLocal.Count, refused);
+    else if (analysis.missingLocal.Count > deletes.Count)
+      Console.WriteLine("Keeping {0} cloud files that were not on this device at launch", analysis.missingLocal.Count - deletes.Count);
+    if (analysis.changedLocal.Count == 0 && deletes.Count == 0)
     {
       Console.WriteLine("Nothing to do");
       await CloudSyncCompletion.CompleteUploadAsync(appid, null, () => Task.FromResult(true), () => { },
@@ -2229,9 +2278,19 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       return;
     }
     // Begin upload
-    var (filesToUpload, filesToDelete) = CloudUtils.PlanUpload(analysis);
+    var (filesToUpload, filesToDelete) = CloudUtils.PlanUpload(analysis, deletes);
+    if (filesToUpload.Count == 0)
+    {
+      await CloudSyncCompletion.CompleteUploadAsync(appid, null,
+        () => DeleteRemovedSavesAsync(appidParsed, true, filesToDelete, remoteCacheFile, paths, platformToSync),
+        () => WriteAutocloud(paths),
+        progress => OnCloudSaveSyncProgressed?.Invoke(progress),
+        failure => OnCloudSyncFailed?.Invoke(failure));
+      Console.WriteLine("Upload complete");
+      return;
+    }
 
-    var uploadData = await this.session.steamCloud.BeginAppUploadBatch(appidParsed, [.. filesToUpload], [.. filesToDelete]);
+    var uploadData = await this.session.steamCloud.BeginAppUploadBatch(appidParsed, [.. filesToUpload], []);
     if (uploadData == null)
     {
       Console.WriteLine("Failed to initialize upload with steam services");
@@ -2298,36 +2357,40 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
         currentError = CloudSyncCompletion.FileError(exception, currentError, SyncState.Upload);
       }
     }
-    foreach (var path in filesToDelete)
-    {
-      cachedFiles.TryGetValue(path, out var uploadFile);
-      if (uploadFile == null) continue;
-      var delRes = await this.session.steamCloud.DeleteFileAsync(appidParsed, path, uploadData.batch_id);
-      if (delRes == null)
-      {
-        Console.WriteLine("Failed to call delete on a file");
-        currentError ??= DbusErrors.CloudFileUpload;
-        continue;
-      }
-    }
     var eResult = currentError == null ? EResult.OK : EResult.Fail;
     await CloudSyncCompletion.CompleteUploadAsync(appid, currentError,
       async () =>
       {
+        bool committed;
         try
         {
-          return await this.session.steamCloud.CompleteAppUploadBatch(appidParsed, uploadData.batch_id, (uint)eResult) != null;
+          committed = await this.session.steamCloud.CompleteAppUploadBatch(appidParsed, uploadData.batch_id, (uint)eResult) != null;
         }
         finally
         {
           // Steam advances the change number even for a failed batch, so the cache is read back either way.
-          await RecordCloudStateAsync(appidParsed, remoteCacheFile, paths, platformToSync, filesToDelete, SyncState.Upload);
+          await RecordCloudStateAsync(appidParsed, remoteCacheFile, paths, platformToSync, [], SyncState.Upload);
         }
+        var uploadsCommitted = committed && currentError == null;
+        return await DeleteRemovedSavesAsync(appidParsed, uploadsCommitted, filesToDelete, remoteCacheFile, paths, platformToSync) && committed;
       },
       () => WriteAutocloud(paths),
       progress => OnCloudSaveSyncProgressed?.Invoke(progress),
       failure => OnCloudSyncFailed?.Invoke(failure));
     Console.WriteLine("Upload complete");
+  }
+
+  async Task<bool> DeleteRemovedSavesAsync(uint appId, bool uploadsCommitted, IReadOnlyList<string> deletes, RemoteCache cache, CloudPathObject[] paths, ERemoteStoragePlatform platform)
+  {
+    try
+    {
+      return await CloudUtils.DeleteAfterUploadsAsync(this.session!.steamCloud!, appId, uploadsCommitted, deletes);
+    }
+    finally
+    {
+      if (uploadsCommitted && deletes.Count > 0)
+        await RecordCloudStateAsync(appId, cache, paths, platform, deletes, SyncState.Upload);
+    }
   }
 
   // Records what Steam Cloud now holds as the cache Steam's client syncs from.
