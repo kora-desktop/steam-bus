@@ -249,4 +249,23 @@ public class CloudUploadTests
     Assert.That(persisted, Is.False);
     Assert.That(failures.Single().SyncState, Is.EqualTo((uint)SyncState.Download));
   }
+
+  // Steam's client does not see an empty file as a save: its pattern search skips it and it forgets any
+  // cloud entry for one, so uploading it would send it again on every quit.
+  [Test]
+  public void AnEmptySaveIsNotPlannedForUpload()
+  {
+    var empty = Path.Join(dir, "DONT PLACE ANY FILES HERE");
+    File.WriteAllBytes(empty, []);
+    var save = Path.Join(dir, "world.bin");
+    File.WriteAllText(save, "progress");
+    var local = new Dictionary<string, LocalFile>();
+    foreach (var path in new[] { empty, save })
+    {
+      var file = new LocalFile(path, Path.GetFileName(path), "%WinAppDataLocalLow%Studio/", ERemoteStoragePlatform.All);
+      local[file.GetRemotePath()] = file;
+    }
+    var analysis = CloudUtils.AnalyzeSaves(new CCloud_GetAppFileChangelist_Response(), [], local, ERemoteStoragePlatform.All);
+    Assert.That(analysis.changedLocal.Select(file => file.RelativePath), Is.EqualTo(new[] { "world.bin" }));
+  }
 }
