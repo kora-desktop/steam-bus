@@ -93,35 +93,63 @@ public class ClientSharedMemory
         for (var p = byPid.GetValueOrDefault(Environment.ProcessId); p != null && ancestors.Add(p.ParentPid); p = byPid.GetValueOrDefault(p.ParentPid)) { }
         foreach (var process in processes)
         {
-            // Another user's process, or a zombie, which has no memory and no files left
-            if (process.Uid != uid || process.Zombie) continue;
+            if (process.Uid != uid) continue;
 
+            // A process whose main thread has exited shows as a zombie with empty maps and fds, while its other
+            // threads still hold its memory and files. Only a zombie with no live thread holds nothing.
+            var dir = Path.Join(procDirectory, process.Pid.ToString());
             var readable = true;
-            try
-            {
-                foreach (var line in File.ReadLines(Path.Join(procDirectory, process.Pid.ToString(), "maps")))
-                {
-                    if (MappedFile(line) is { } id) held.Add(id);
-                }
-            }
-            catch (UnauthorizedAccessException) { readable = false; }
-            catch (IOException) { }
-
-            try
-            {
-                foreach (var fd in Directory.EnumerateFileSystemEntries(Path.Join(procDirectory, process.Pid.ToString(), "fd")))
-                {
-                    if (OpenSegment(fd) is { } id) held.Add(id);
-                }
-            }
-            catch (UnauthorizedAccessException) { readable = false; }
-            catch (IOException) { }
+            foreach (var task in process.Zombie ? LiveThreads(dir) : new[] { dir })
+                readable &= ReadHeld(task, held);
 
             if (!readable && !ancestors.Contains(process.Pid) && MayBeSteams(process, byPid, ourGroup)) unreadable.Add(process);
         }
 
         return (held, unreadable);
     }
+
+    static IEnumerable<string> LiveThreads(string process)
+    {
+        try
+        {
+            return Directory.EnumerateDirectories(Path.Join(process, "task"))
+                .Where(task => ReadText(Path.Join(task, "status")) is { } status && !IsZombie(status)).ToList();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+    }
+
+    // Adds what the process or thread at dir has mapped or open, false when the kernel refuses to say
+    bool ReadHeld(string dir, HashSet<FileId> held)
+    {
+        var readable = true;
+        try
+        {
+            foreach (var line in File.ReadLines(Path.Join(dir, "maps")))
+            {
+                if (MappedFile(line) is { } id) held.Add(id);
+            }
+        }
+        catch (UnauthorizedAccessException) { readable = false; }
+        catch (IOException) { }
+
+        try
+        {
+            foreach (var fd in Directory.EnumerateFileSystemEntries(Path.Join(dir, "fd")))
+            {
+                if (OpenSegment(fd) is { } id) held.Add(id);
+            }
+        }
+        catch (UnauthorizedAccessException) { readable = false; }
+        catch (IOException) { }
+
+        return readable;
+    }
+
+    static bool IsZombie(string status) =>
+        status.Split('\n').FirstOrDefault(l => l.StartsWith("State:"))?.Split((char[])['\t', ' '], StringSplitOptions.RemoveEmptyEntries) is [_, "Z" or "X", ..];
 
     // Steam's processes and games run in SteamBus's own cgroup on GameOS, and their command lines name Steam,
     // which a game's does through its steamapps path. A process counts when it or a parent does either.
@@ -145,16 +173,15 @@ public class ClientSharedMemory
         if (ReadText(Path.Join(dir, "status")) is not { } status) return null;
         uint? realUid = null;
         int parent = 0;
-        bool zombie = false;
         foreach (var line in status.Split('\n'))
         {
             var fields = line.Split((char[])['\t', ' '], StringSplitOptions.RemoveEmptyEntries);
             if (fields.Length < 2) continue;
             if (fields[0] == "Uid:" && uint.TryParse(fields[1], out var u)) realUid = u;
             else if (fields[0] == "PPid:") int.TryParse(fields[1], out parent);
-            else if (fields[0] == "State:") zombie = fields[1] is "Z" or "X";
         }
         if (realUid is not { } owner) return null;
+        var zombie = IsZombie(status);
         var name = ReadText(Path.Join(dir, "comm"))?.Trim() ?? "";
         var commandLine = ReadText(Path.Join(dir, "cmdline"))?.Replace('\0', ' ') ?? "";
         return new ProcessInfo(pid, name, parent, owner, zombie, commandLine, ReadText(Path.Join(dir, "cgroup")) ?? "");

@@ -130,6 +130,18 @@ public class ClientSharedMemoryTests
     File.WriteAllText(Path.Join(dir, "cgroup"), group);
     Directory.CreateDirectory(Path.Join(dir, "maps"));
     Directory.CreateDirectory(Path.Join(dir, "fd"));
+    if (state == "Z") AddThread(pid, tid: pid, "Z");
+  }
+
+  // A thread of a fake process, readable, or refusing reads like one that is not dumpable
+  string AddThread(int pid, int tid, string state, bool readable = true)
+  {
+    var dir = Directory.CreateDirectory(Path.Join(proc, pid.ToString(), "task", tid.ToString())).FullName;
+    File.WriteAllText(Path.Join(dir, "status"), $"State:\t{state}\n");
+    if (readable) File.WriteAllText(Path.Join(dir, "maps"), "");
+    else Directory.CreateDirectory(Path.Join(dir, "maps"));
+    Directory.CreateDirectory(Path.Join(dir, "fd"));
+    return dir;
   }
 
   static string OurGroup => File.ReadAllText("/proc/self/cgroup");
@@ -192,6 +204,35 @@ public class ClientSharedMemoryTests
 
     Assert.That(Memory().RemoveOrphans(), Is.EqualTo(1));
     Assert.That(File.Exists(left), Is.False);
+  }
+
+  // A process whose main thread has exited is a zombie with empty maps and fds, its other threads run on
+  [Test]
+  public void KeepsSegmentsTheThreadsOfAZombieLeaderHold()
+  {
+    var held = Create(Segment("held"));
+    var left = Create(Segment("left"));
+    Unreadable(900001, "steam", "steam", OtherGroup, state: "Z");
+    Directory.Delete(Path.Join(proc, "900001", "maps"));
+    File.WriteAllText(Path.Join(proc, "900001", "maps"), "");
+    var id = ClientSharedMemory.Stat(held, follow: false)!.Value.Id;
+    var thread = AddThread(900001, 900002, "S");
+    File.WriteAllText(Path.Join(thread, "maps"), $"7f0000000000-7f0000001000 rw-s 00000000 {id.Major:x2}:{id.Minor:x2} {id.Inode} {held}\n");
+
+    Assert.That(Memory().RemoveOrphans(), Is.EqualTo(1));
+    Assert.That(File.Exists(held), Is.True, "a live thread of the process has it mapped");
+    Assert.That(File.Exists(left), Is.False);
+  }
+
+  [Test]
+  public void KeepsEverySegmentWhileTheThreadsOfAZombieLeaderCannotBeRead()
+  {
+    var left = Create(Segment("1bbb2d49"));
+    Unreadable(900001, "GameThread", "Z:\\games\\game.exe", OurGroup, state: "Z");
+    AddThread(900001, 900002, "S", readable: false);
+
+    Assert.That(Memory().RemoveOrphans(), Is.Zero);
+    Assert.That(File.Exists(left), Is.True);
   }
 
   [TestCase("7fd6cb581000-7fd6cb599000 rw-s 00000000 00:1a 4711                       /dev/shm/u1000-Shm_c9edbd50", 0u, 0x1au, 4711ul)]
