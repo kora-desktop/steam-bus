@@ -2204,7 +2204,9 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       Console.WriteLine("Focefully uploading files");
     }
     Console.WriteLine("Before upload analysis: Changed locally: {0} Missing local: {1}", analysis.changedLocal.Count, analysis.missingLocal.Count);
-    if (analysis.changedLocal.Count == 0 && analysis.missingLocal.Count == 0)
+    if (analysis.missingLocal.Count > 0)
+      Console.WriteLine("Keeping {0} cloud files that are not on this device", analysis.missingLocal.Count);
+    if (analysis.changedLocal.Count == 0)
     {
       Console.WriteLine("Nothing to do");
       await CloudSyncCompletion.CompleteUploadAsync(appid, null, () => Task.FromResult(true), () => { },
