@@ -34,9 +34,11 @@ public class ClientStartTests
     printf '%s\n' "$@" > "$here/arguments"
     mkdir -p "$config"
     exec 3>>"$config/steam.pipe"
+    # A segment it holds while it runs and leaves behind when it quits, like the real client
+    if [ -n "${FAKE_SHM:-}" ]; then exec 4>"$FAKE_SHM/u$(id -u)-Shm_client$$"; fi
     echo $$ > "$config/steam.pid"
     cat "$here/output" >&2
-    while :; do sleep 0.2; done
+    while :; do sleep 0.2 4>&-; done
     """;
 
   string scratch = "";
@@ -62,13 +64,14 @@ public class ClientStartTests
   public void TearDown()
   {
     Environment.SetEnvironmentVariable("PATH", savedPath);
+    Environment.SetEnvironmentVariable("FAKE_SHM", null);
     Directory.Delete(scratch, recursive: true);
   }
 
-  static async Task<SteamClientApp> CreateApp()
+  static async Task<SteamClientApp> CreateApp(string? shm = null)
   {
     var tools = Directory.CreateDirectory(Path.Join(BaseDirectory.DataHome, "steambus", "tools")).FullName;
-    return new SteamClientApp(new DisplayManager(startHeadless: false), await DepotConfigStore.CreateAsync([]), await DepotConfigStore.CreateAsync([tools]));
+    return new SteamClientApp(new DisplayManager(startHeadless: false), await DepotConfigStore.CreateAsync([]), await DepotConfigStore.CreateAsync([tools])) { SharedMemory = new ClientSharedMemory(shm) };
   }
 
   // The start waits for the client to run, a missing line would keep it for the 60 s start timeout
@@ -104,6 +107,35 @@ public class ClientStartTests
     {
       await app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(10));
     }
+  }
+
+  // The client leaves its segments in /dev/shm on every run. A start removes what earlier clients left,
+  // keeps what the running one holds, and its exit removes its own.
+  [Test, Timeout(60_000)]
+  public async Task ClientSharedMemoryIsRemovedOnceNoProcessHoldsIt()
+  {
+    var shm = Directory.CreateDirectory(Path.Join(scratch, "shm")).FullName;
+    var segments = $"u{ClientSharedMemory.UserId()}-Shm_*";
+    var left = Path.Join(shm, $"u{ClientSharedMemory.UserId()}-Shm_1bbb2d49");
+    File.WriteAllBytes(left, new byte[16]);
+    Environment.SetEnvironmentVariable("FAKE_SHM", shm);
+
+    var app = await CreateApp(shm);
+    try
+    {
+      await app.Start(0, "", "", offlineMode: false, waitForUi: false).WaitAsync(TimeSpan.FromSeconds(20));
+      Assert.That(File.Exists(left), Is.False, "the start removes a segment an earlier client left");
+      Assert.That(Directory.GetFiles(shm, segments), Has.Length.EqualTo(1), "the running client keeps its own");
+    }
+    finally
+    {
+      await app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(10));
+    }
+
+    var deadline = DateTime.UtcNow.AddSeconds(10);
+    while ((app.running || Directory.GetFiles(shm, segments).Length > 0) && DateTime.UtcNow < deadline)
+      await Task.Delay(100);
+    Assert.That(Directory.GetFiles(shm, segments), Is.Empty, "the exit removes the segment the client left");
   }
 
   [Test]

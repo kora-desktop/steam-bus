@@ -54,6 +54,7 @@ public class SteamClientApp
     private bool isReady;
     private string updatingToVersion = "0";
     internal ClientUpdateSteps UpdateSteps { get; init; } = new();
+    internal ClientSharedMemory SharedMemory { get; init; } = new();
     private Process? process;
 
     private TaskCompletionSource? updateStartedTask;
@@ -164,6 +165,9 @@ public class SteamClientApp
             ending.TrySetResult();
             if (endingTask == ending) endingTask = null;
         }
+
+        // Segments the clients before this one left behind, while none of ours runs
+        SharedMemory.RemoveOrphans();
 
         startingTask = new();
         runningTask = new();
@@ -628,6 +632,9 @@ public class SteamClientApp
         readyTask = null;
         updateStartedTask?.TrySetCanceled();
         updateStartedTask = null;
+
+        // Its web helper can outlive it for a moment, the next start removes what that one still held
+        SharedMemory.RemoveOrphans();
 
         AppDomain.CurrentDomain.ProcessExit -= OnMainProcessExit;
         Console.CancelKeyPress -= OnMainProcessExit;
