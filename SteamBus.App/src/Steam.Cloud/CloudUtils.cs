@@ -66,6 +66,8 @@ public class CloudUtils
         }
         foreach (var file in localFiles)
         {
+            // Steam's client skips empty files when it matches save patterns, and forgets their cloud entries.
+            if (file.Value.Size == 0) continue;
             filePathToSha.TryGetValue(file.Key, out var asd);
             if (!remoteFiles.TryGetValue(file.Key, out var remoteFile))
             {
