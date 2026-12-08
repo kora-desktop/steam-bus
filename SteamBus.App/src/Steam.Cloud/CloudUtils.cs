@@ -249,13 +249,12 @@ public class CloudUtils
             else
             {
                 var offset = request.ShouldSerializeblock_offset() ? (long)request.block_offset : 0;
-                var length = request.ShouldSerializeblock_length() ? (int)request.block_length : (int)fileContents.Length;
-
-                if (length != 0)
-                {
-                    fileContents.Seek(offset, SeekOrigin.Begin);
-                    httpRequest.Content = new StreamContent(fileContents, length);
-                }
+                var length = request.ShouldSerializeblock_length() ? (int)request.block_length : (int)(fileContents.Length - offset);
+                // Always a body, even an empty one: without it the content headers Steam signed are dropped and storage answers 403.
+                var block = new byte[length];
+                fileContents.Seek(offset, SeekOrigin.Begin);
+                await fileContents.ReadExactlyAsync(block);
+                httpRequest.Content = new ByteArrayContent(block);
             }
 
             foreach (var header in request.request_headers)
