@@ -56,6 +56,7 @@ public class SteamClientApp
     private bool isReady;
     private string updatingToVersion = "0";
     internal ClientUpdateSteps UpdateSteps { get; init; } = new();
+    internal ClientSharedMemory SharedMemory { get; init; } = new();
     private Process? process;
 
     private TaskCompletionSource? updateStartedTask;
@@ -171,6 +172,9 @@ public class SteamClientApp
             ending.TrySetResult();
             if (endingTask == ending) endingTask = null;
         }
+
+        // Segments the clients before this one left behind, while none of ours runs
+        RemoveLeftSharedMemory();
 
         startingTask = new();
         runningTask = new();
@@ -635,6 +639,9 @@ public class SteamClientApp
         updateStartedTask?.TrySetCanceled();
         updateStartedTask = null;
 
+        // Its web helper can outlive it for a moment, the next start removes what that one still held
+        RemoveLeftSharedMemory();
+
         AppDomain.CurrentDomain.ProcessExit -= OnMainProcessExit;
         Console.CancelKeyPress -= OnMainProcessExit;
 
@@ -681,6 +688,19 @@ public class SteamClientApp
         {
             Console.WriteLine("The previous steam client did not exit");
             throw DbusExceptionHelper.ThrowTimeout($"The previous Steam client did not exit within {PreviousClientExitTimeout.TotalSeconds:F0} s");
+        }
+    }
+
+    // Runs from the client's exit event too, where an exception would end SteamBus
+    void RemoveLeftSharedMemory()
+    {
+        try
+        {
+            SharedMemory.RemoveOrphans();
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine($"Could not remove the Steam client's shared memory: {e}");
         }
     }
 
