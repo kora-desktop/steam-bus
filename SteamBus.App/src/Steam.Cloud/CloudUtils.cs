@@ -41,10 +41,17 @@ public class CloudUtils
     public static (List<string> Upload, List<string> Delete) PlanUpload(AnalisisResult analysis, IReadOnlyList<string>? deletes = null) =>
         (analysis.changedLocal.Select(file => file.GetRemotePath()).ToList(), deletes?.ToList() ?? []);
 
-    // Removes the saves the game deleted, in a batch of their own.
+    // Removes the saves the game deleted, in a batch of their own and only once every upload of the session
+    // committed: in a rename, the old save must not leave the cloud before the new one is there. A delete
+    // skipped here is not retried, and the file stays in the cloud.
     public static async Task<bool> DeleteAfterUploadsAsync(ICloudBatchApi api, uint appid, bool uploadsCommitted, IReadOnlyList<string> deletes)
     {
         if (deletes.Count == 0) return true;
+        if (!uploadsCommitted)
+        {
+            Console.WriteLine("An upload failed, so the {0} cloud files the game removed stay for now", deletes.Count);
+            return true;
+        }
         var batch = await api.BeginAppUploadBatch(appid, [], [.. deletes]);
         if (batch == null) return false;
         var deleted = true;

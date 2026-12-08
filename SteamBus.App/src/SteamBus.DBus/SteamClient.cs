@@ -2264,8 +2264,18 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
     }
     // Begin upload
     var (filesToUpload, filesToDelete) = CloudUtils.PlanUpload(analysis, deletes);
+    if (filesToUpload.Count == 0)
+    {
+      await CloudSyncCompletion.CompleteUploadAsync(appid, null,
+        () => DeleteRemovedSavesAsync(appidParsed, true, filesToDelete, remoteCacheFile, paths, platformToSync),
+        () => WriteAutocloud(paths),
+        progress => OnCloudSaveSyncProgressed?.Invoke(progress),
+        failure => OnCloudSyncFailed?.Invoke(failure));
+      Console.WriteLine("Upload complete");
+      return;
+    }
 
-    var uploadData = await this.session.steamCloud.BeginAppUploadBatch(appidParsed, [.. filesToUpload], [.. filesToDelete]);
+    var uploadData = await this.session.steamCloud.BeginAppUploadBatch(appidParsed, [.. filesToUpload], []);
     if (uploadData == null)
     {
       Console.WriteLine("Failed to initialize upload with steam services");
@@ -2332,36 +2342,40 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
         currentError = CloudSyncCompletion.FileError(exception, currentError, SyncState.Upload);
       }
     }
-    foreach (var path in filesToDelete)
-    {
-      cachedFiles.TryGetValue(path, out var uploadFile);
-      if (uploadFile == null) continue;
-      var delRes = await this.session.steamCloud.DeleteFileAsync(appidParsed, path, uploadData.batch_id);
-      if (delRes == null)
-      {
-        Console.WriteLine("Failed to call delete on a file");
-        currentError ??= DbusErrors.CloudFileUpload;
-        continue;
-      }
-    }
     var eResult = currentError == null ? EResult.OK : EResult.Fail;
     await CloudSyncCompletion.CompleteUploadAsync(appid, currentError,
       async () =>
       {
+        bool committed;
         try
         {
-          return await this.session.steamCloud.CompleteAppUploadBatch(appidParsed, uploadData.batch_id, (uint)eResult) != null;
+          committed = await this.session.steamCloud.CompleteAppUploadBatch(appidParsed, uploadData.batch_id, (uint)eResult) != null;
         }
         finally
         {
           // Steam advances the change number even for a failed batch, so the cache is read back either way.
-          await RecordCloudStateAsync(appidParsed, remoteCacheFile, paths, platformToSync, filesToDelete, SyncState.Upload);
+          await RecordCloudStateAsync(appidParsed, remoteCacheFile, paths, platformToSync, [], SyncState.Upload);
         }
+        var uploadsCommitted = committed && currentError == null;
+        return await DeleteRemovedSavesAsync(appidParsed, uploadsCommitted, filesToDelete, remoteCacheFile, paths, platformToSync) && committed;
       },
       () => WriteAutocloud(paths),
       progress => OnCloudSaveSyncProgressed?.Invoke(progress),
       failure => OnCloudSyncFailed?.Invoke(failure));
     Console.WriteLine("Upload complete");
+  }
+
+  async Task<bool> DeleteRemovedSavesAsync(uint appId, bool uploadsCommitted, IReadOnlyList<string> deletes, RemoteCache cache, CloudPathObject[] paths, ERemoteStoragePlatform platform)
+  {
+    try
+    {
+      return await CloudUtils.DeleteAfterUploadsAsync(this.session!.steamCloud!, appId, uploadsCommitted, deletes);
+    }
+    finally
+    {
+      if (uploadsCommitted && deletes.Count > 0)
+        await RecordCloudStateAsync(appId, cache, paths, platform, deletes, SyncState.Upload);
+    }
   }
 
   // Records what Steam Cloud now holds as the cache Steam's client syncs from.
