@@ -1989,7 +1989,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       return [];
     }
     var installedInfo = depotConfigStore.GetInstalledAppInfo(appId);
-    var results = SavePaths.Resolve(appId, appInfo, platform, this.session!.SteamUser!.SteamID!, installedInfo?.Info.InstalledPath);
+    var results = SavePaths.ResolveKnown(appId, appInfo, platform, this.session!.SteamUser!.SteamID!, installedInfo?.Info.InstalledPath);
     if (results.Length == 0) Console.WriteLine("Steam Cloud is not configured for this game.");
     return results;
   }
