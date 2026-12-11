@@ -104,6 +104,9 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   public event Action<CloudSyncFailure>? OnCloudSyncFailed;
   private readonly SaveBackup saveBackup = new(SaveBackup.DefaultRoot());
   private readonly LaunchRecords launchRecords = new();
+  // The game whose run here ended last: Steam still counts it as playing for a moment
+  private uint? endedAppId;
+  private static readonly TimeSpan EndedGameWait = TimeSpan.FromSeconds(10);
 
   private SteamClientApp steamClientApp;
   // Starts of the client one setup makes before it gives up on a client that keeps exiting mid-update
@@ -1181,6 +1184,8 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
 
     try
     {
+      if (!wantsOfflineMode && session.playingBlocked && endedAppId is uint ended)
+        await session.WaitForEndedGame(ended, EndedGameWait);
       if (!wantsOfflineMode && session.playingBlocked) throw DbusExceptionHelper.ThrowPlayingBlocked();
 
       // Return early in case steam client is already running and ready
@@ -1222,6 +1227,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
   Task IPluginLibraryProvider.PostLaunchHookAsync(string appId)
   {
     Console.WriteLine($"Running post launch hook for appId:{appId}");
+    endedAppId = ParseAppId(appId);
     var shutdown = steamClientApp.RequestShutdown();
     _ = Task.Run(async () =>
     {

@@ -110,6 +110,15 @@ sealed class SessionHarness : IAsyncDisposable
     return callback;
   }
 
+  public static SteamUser.PlayingSessionStateCallback PlayingState(uint appId, bool blocked)
+  {
+    var callback = (SteamUser.PlayingSessionStateCallback)RuntimeHelpers.GetUninitializedObject(typeof(SteamUser.PlayingSessionStateCallback));
+    typeof(SteamUser.PlayingSessionStateCallback).GetProperty(nameof(SteamUser.PlayingSessionStateCallback.PlayingAppID))!.SetValue(callback, appId);
+    typeof(SteamUser.PlayingSessionStateCallback).GetProperty(nameof(SteamUser.PlayingSessionStateCallback.PlayingBlocked))!.SetValue(callback, blocked);
+    typeof(CallbackMsg).GetProperty(nameof(CallbackMsg.JobID))!.SetValue(callback, JobID.Invalid);
+    return callback;
+  }
+
   public int AuthErrorCount
   {
     get { lock (AuthErrors) return AuthErrors.Count; }

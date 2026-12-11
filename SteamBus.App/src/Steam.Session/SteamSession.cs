@@ -126,6 +126,8 @@ public class SteamSession : IDisposable
 
   public uint playingAppID { get; private set; }
   public bool playingBlocked { get; private set; }
+  // Completes once Steam reports playing is no longer blocked, and is then replaced
+  private TaskCompletionSource playingUnblocked = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
   public bool isOnline;
 
@@ -1727,6 +1729,25 @@ public class SteamSession : IDisposable
 
     playingAppID = callback.PlayingAppID;
     playingBlocked = callback.PlayingBlocked;
+    if (!playingBlocked)
+      Interlocked.Exchange(ref playingUnblocked, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+  }
+
+  // Our own client's game keeps playing blocked until Steam sees it end, about a second after its quit.
+  // Waits that long for the game that ended here, never for one played elsewhere. True once unblocked.
+  public async Task<bool> WaitForEndedGame(uint endedAppId, TimeSpan timeout)
+  {
+    var unblocked = playingUnblocked.Task;
+    if (!playingBlocked) return true;
+    if (playingAppID != endedAppId) return false;
+
+    Console.WriteLine($"Waiting for Steam to see app {endedAppId} end");
+    try
+    {
+      await unblocked.WaitAsync(timeout);
+    }
+    catch (TimeoutException) { }
+    return !playingBlocked;
   }
 
   private void OnPersonaState(SteamFriends.PersonaStateCallback callback)
