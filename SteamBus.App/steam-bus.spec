@@ -1,5 +1,5 @@
 Name: SteamBus
-Version: 2.0.9
+Version: 2.0.10
 Release: 1%{?dist}
 Summary: SteamBus app used to interface with Steam Services
 License: GPLv2
