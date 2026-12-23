@@ -150,6 +150,9 @@ public class DepotConfigStore
 
     private Dictionary<uint, CancellationTokenSource> _moveCancellationTokenMap = [];
 
+    // A move writes each file under this name first, so that a file under its own name is always whole
+    private const string MOVE_TEMPORARY_FILE = ".steambus-moving";
+
     DepotConfigStore()
     {
         appInfoCache = new AppInfoCache(AppInfoCache.DefaultPath());
@@ -1182,7 +1185,8 @@ public class DepotConfigStore
     }
 
     /// <summary>
-    /// Moves the installed app to a new directory
+    /// Moves the installed app to a new directory. The old copy stays as it is until the new one is complete
+    /// and its manifest is the only one left; from then on nothing touches the new copy.
     /// </summary>
     /// <param name="appId"></param>
     /// <param name="newInstallDirectory"></param>
@@ -1206,6 +1210,9 @@ public class DepotConfigStore
         var cts = new CancellationTokenSource();
         _moveCancellationTokenMap.Add(appId, cts);
 
+        // What this move put at the destination, in order: all that a failure removes
+        var created = new List<string>();
+
         try
         {
             if (!manifestPathMap.TryGetValue(appId, out var currentManifestPath) ||
@@ -1216,7 +1223,26 @@ public class DepotConfigStore
             if (currentInstallDirectory == null) throw DbusExceptionHelper.ThrowAppNotInstalled();
 
             if (!Directory.Exists(newInstallDirectory))
+            {
                 Directory.CreateDirectory(newInstallDirectory);
+                created.Add(newInstallDirectory);
+            }
+
+            var temporaryFile = Path.Join(newInstallDirectory, MOVE_TEMPORARY_FILE);
+            var temporaryFileInCurrent = Path.Join(currentInstallDirectory, MOVE_TEMPORARY_FILE);
+            File.Delete(temporaryFile);
+            File.Delete(temporaryFileInCurrent);
+            created.Add(temporaryFile);
+            File.WriteAllText(temporaryFile, "");
+
+            // Both paths can lead to the same folder, through a link for example
+            if (File.Exists(temporaryFileInCurrent))
+            {
+                File.Delete(temporaryFile);
+                Console.WriteLine($"App:{appId} is already in {newInstallDirectory}");
+                OnMoveItemCompleted?.Invoke((appId.ToString(), newInstallDirectory));
+                return;
+            }
 
             var files = Directory.GetFiles(currentInstallDirectory, "*", SearchOption.AllDirectories);
             var directories = Directory.GetDirectories(currentInstallDirectory, "*", SearchOption.AllDirectories);
@@ -1231,49 +1257,86 @@ public class DepotConfigStore
                 string relativePath = Path.GetRelativePath(currentInstallDirectory, directory);
                 string destinationDir = Path.Combine(newInstallDirectory, relativePath);
 
+                // It could lead back to the old copy
+                if (new DirectoryInfo(destinationDir).LinkTarget != null)
+                    throw new IOException($"{destinationDir} is a link");
+
                 if (!Directory.Exists(destinationDir))
+                {
                     Directory.CreateDirectory(destinationDir);
+                    created.Add(destinationDir);
+                }
             }
 
             // Copy files
+            var copied = new Dictionary<string, (long Size, DateTime WriteTime)>();
             foreach (var file in files)
             {
                 cts.Token.ThrowIfCancellationRequested();
 
                 string relativePath = Path.GetRelativePath(currentInstallDirectory, file);
                 string destinationFile = Path.Combine(newInstallDirectory, relativePath);
-                var directory = Path.GetDirectoryName(destinationFile)!;
+                var state = GetFileState(file);
+                var isLink = new FileInfo(destinationFile).LinkTarget != null;
+                var exists = isLink || File.Exists(destinationFile);
 
-                if (!Directory.Exists(directory))
-                    Directory.CreateDirectory(directory);
-
-                if (!File.Exists(destinationFile))
-                    File.Copy(file, destinationFile, true);
+                // A file that is already there is kept only if it is the same one
+                if (!exists || isLink || GetFileState(destinationFile) != state)
+                {
+                    File.Copy(file, temporaryFile, true);
+                    File.Move(temporaryFile, destinationFile, true);
+                    if (!exists) created.Add(destinationFile);
+                }
+                copied[relativePath] = state;
 
                 processedItems++;
                 int progress = (int)((double)processedItems / totalItems * 100);
                 OnMoveItemProgressed?.Invoke((appId.ToString(), progress));
             }
 
-            cts.Token.ThrowIfCancellationRequested();
+            // The old copy goes only once the drive really has the new one
+            File.WriteAllText(temporaryFile, "");
+            Disk.Flush(temporaryFile);
+            File.Delete(temporaryFile);
+
+            foreach (var file in Directory.GetFiles(currentInstallDirectory, "*", SearchOption.AllDirectories))
+            {
+                string relativePath = Path.GetRelativePath(currentInstallDirectory, file);
+                if (!copied.TryGetValue(relativePath, out var state) || GetFileState(file) != state)
+                    throw new IOException($"{file} was changed during the move");
+                if (GetFileState(Path.Combine(newInstallDirectory, relativePath)).Size != state.Size)
+                    throw new IOException($"The copy of {file} is not complete");
+            }
 
             WithLock(() =>
             {
+                cts.Token.ThrowIfCancellationRequested();
+
                 var newManifestPath = Path.Join(Directory.GetParent(Directory.GetParent(newInstallDirectory)!.FullName)!.FullName, $"appmanifest_{appId}.acf");
                 var newExtraManifestPath = newManifestPath.Replace(".acf", ".extra.acf");
-                File.Copy(currentManifestPath, newManifestPath, true);
-                File.Copy(currentExtraManifestPath, newExtraManifestPath, true);
+                created.Add(newManifestPath);
+                created.Add(newExtraManifestPath);
+                manifestMap[appId].SaveToFileWithAtomicRename(newManifestPath);
+                manifestExtraMap[appId].SaveToFileWithAtomicRename(newExtraManifestPath);
+                Disk.Flush(newManifestPath);
 
-                Directory.Delete(currentInstallDirectory, true);
+                // The switch: from here on the new copy is the game, and nothing undoes it
                 File.Delete(currentManifestPath);
-                File.Delete(currentExtraManifestPath);
+                created.Clear();
 
                 manifestPathMap[appId] = newManifestPath;
                 manifestExtraPathMap[appId] = newExtraManifestPath;
-
-                manifestMap[appId].SaveToFileWithAtomicRename(manifestPathMap[appId]);
-                manifestExtraMap[appId].SaveToFileWithAtomicRename(manifestExtraPathMap[appId]);
             });
+
+            try
+            {
+                File.Delete(currentExtraManifestPath);
+                Directory.Delete(currentInstallDirectory, true);
+            }
+            catch (Exception err)
+            {
+                Console.Error.WriteLine($"App:{appId} was moved, but {currentInstallDirectory} could not be removed completely: {err}");
+            }
 
             OnMoveItemProgressed?.Invoke((appId.ToString(), 100));
             OnMoveItemCompleted?.Invoke((appId.ToString(), newInstallDirectory));
@@ -1282,26 +1345,53 @@ public class DepotConfigStore
         {
             Console.WriteLine("Operation cancelled, rolling back...");
             OnMoveItemFailed?.Invoke((appId.ToString(), DbusErrors.MoveItemCancelled));
-            if (Directory.Exists(newInstallDirectory))
-                Directory.Delete(newInstallDirectory, true);
+            RemoveCreatedByMove(created);
         }
         catch (DBusException err)
         {
             Console.Error.WriteLine($"DBus exception when moving item: {err}");
             OnMoveItemFailed?.Invoke((appId.ToString(), err.ErrorName));
-            if (Directory.Exists(newInstallDirectory))
-                Directory.Delete(newInstallDirectory, true);
+            RemoveCreatedByMove(created);
         }
         catch (Exception err)
         {
             Console.Error.WriteLine($"Exception when moving item: {err}");
             OnMoveItemFailed?.Invoke((appId.ToString(), err.Message));
-            if (Directory.Exists(newInstallDirectory))
-                Directory.Delete(newInstallDirectory, true);
+            RemoveCreatedByMove(created);
         }
         finally
         {
             _moveCancellationTokenMap.Remove(appId);
+        }
+    }
+
+    /// <summary>
+    /// Size and write time of a file, or of the file a link leads to
+    /// </summary>
+    private static (long Size, DateTime WriteTime) GetFileState(string path)
+    {
+        var file = (FileInfo?)File.ResolveLinkTarget(path, true) ?? new FileInfo(path);
+        return (file.Length, file.LastWriteTimeUtc);
+    }
+
+    /// <summary>
+    /// Removes what a failed move created, last first. A directory that holds anything else stays.
+    /// </summary>
+    private static void RemoveCreatedByMove(List<string> created)
+    {
+        foreach (var path in Enumerable.Reverse(created))
+        {
+            try
+            {
+                if (Directory.Exists(path))
+                    Directory.Delete(path);
+                else
+                    File.Delete(path);
+            }
+            catch (Exception err)
+            {
+                Console.Error.WriteLine($"Could not remove {path} after a failed move: {err.Message}");
+            }
         }
     }
 

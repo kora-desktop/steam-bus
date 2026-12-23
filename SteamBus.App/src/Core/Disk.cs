@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 using Steam.Config;
 using SteamKit2;
 
@@ -230,6 +232,19 @@ static partial class Disk
 
     throw new IOException($"File '{filePath}' is still locked after {maxRetries} attempts.");
   }
+
+  /// <summary>
+  /// Waits until the drive an existing file is on has stored everything written to it so far
+  /// </summary>
+  public static void Flush(string filePath)
+  {
+    using var handle = File.OpenHandle(filePath);
+    if (syncfs(handle) != 0)
+      throw new IOException($"Could not write to the drive of {filePath}: {Marshal.GetLastPInvokeErrorMessage()}");
+  }
+
+  [DllImport("libc", SetLastError = true)]
+  private static extern int syncfs(SafeFileHandle fd);
 
   private static bool IsFileLocked(IOException e)
   {
