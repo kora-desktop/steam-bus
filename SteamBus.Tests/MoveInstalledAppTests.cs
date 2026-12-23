@@ -8,6 +8,7 @@ namespace SteamBus.Tests;
 public class MoveInstalledAppTests
 {
   const uint App = 2321470;
+  const uint OtherApp = 70;
   const UnixFileMode ReadOnlyFolder = UnixFileMode.UserRead | UnixFileMode.UserExecute;
   static readonly DateTime Written = new(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
 
@@ -32,14 +33,7 @@ public class MoveInstalledAppTests
 
     Write(Path.Join(game, "game.bin"), "the whole game");
     Write(Path.Join(game, "saves", "slot1.dat"), "the newest save");
-    File.WriteAllText(Manifest(from), $$"""
-      "AppState"
-      {
-        "appid" "{{App}}"
-        "StateFlags" "4"
-        "installdir" "Game"
-      }
-      """);
+    WriteManifest(from, App);
 
     store = await DepotConfigStore.CreateAsync([from]);
     completed.Clear();
@@ -56,7 +50,17 @@ public class MoveInstalledAppTests
     Directory.Delete(dir, true);
   }
 
-  static string Manifest(string library) => Path.Join(library, $"appmanifest_{App}.acf");
+  static void WriteManifest(string library, uint app) =>
+    File.WriteAllText(Manifest(library, app), $$"""
+      "AppState"
+      {
+        "appid" "{{app}}"
+        "StateFlags" "4"
+        "installdir" "Game"
+      }
+      """);
+
+  static string Manifest(string library, uint app = App) => Path.Join(library, $"appmanifest_{app}.acf");
   static string ExtraManifest(string library) => Path.Join(library, $"appmanifest_{App}.extra.acf");
 
   static void Write(string path, string content, DateTime? written = null)
@@ -177,7 +181,7 @@ public class MoveInstalledAppTests
 
   // After a power cut a file can have its size and write time, and nothing in it
   [TestCase("Game")]
-  [TestCase(".steambus-move-new-Game")]
+  [TestCase(".steambus-move-new-2321470-Game")]
   public async Task AFileOfAnEarlierMoveIsNotTrusted(string folder)
   {
     var size = "the whole game".Length;
@@ -267,22 +271,164 @@ public class MoveInstalledAppTests
   }
 
   [Test]
-  public async Task AFileWrittenAfterTheCheckIsKept()
+  public async Task AFileWrittenAfterTheCheckIsBroughtOver()
   {
+    Write(Path.Join(game, "settings.ini"), "low");
     OnFlush((folder) =>
     {
-      if (folder == to) Write(Path.Join(game, "saves", "slot2.dat"), "a late save");
+      if (folder != to) return;
+      Write(Path.Join(game, "saves", "slot2.dat"), "a late save");
+      Write(Path.Join(game, "settings.ini"), "max", Written.AddSeconds(1));
+    });
+
+    Move();
+
+    await AssertMoved();
+    Assert.Multiple(() =>
+    {
+      Assert.That(File.ReadAllText(Path.Join(moved, "saves", "slot2.dat")), Is.EqualTo("a late save"));
+      Assert.That(File.ReadAllText(Path.Join(moved, "settings.ini")), Is.EqualTo("max"));
+      Assert.That(MoveFolders(from, ""), Is.Empty);
+    });
+  }
+
+  [Test]
+  public async Task ALateFileThatCannotBeBroughtOverStays()
+  {
+    var late = Path.Join(game, "saves", "slot2.dat");
+    OnFlush((folder) =>
+    {
+      if (folder != to) return;
+      Write(late, "a late save");
+      File.SetUnixFileMode(late, UnixFileMode.None);
     });
 
     Move();
 
     await AssertMoved();
     Assert.That(MoveFolders(from, "old"), Has.Length.EqualTo(1));
-    Assert.That(File.ReadAllText(Path.Join(MoveFolders(from, "old")[0], "saves", "slot2.dat")), Is.EqualTo("a late save"));
+    Assert.That(Path.Join(MoveFolders(from, "old")[0], "saves", "slot2.dat"), Does.Exist);
+  }
+
+  [Test]
+  public async Task AnotherAppAtTheDestinationIsLeftAlone()
+  {
+    WriteManifest(to, OtherApp);
+    Write(Path.Join(moved, "other.bin"), "another game");
+    var progressed = false;
+
+    Move(onProgress: (_) => progressed = true);
+
+    AssertGameIn(game);
+    var afterRestart = await DepotConfigStore.CreateAsync([from, to]);
+    Assert.Multiple(() =>
+    {
+      Assert.That(progressed, Is.False);
+      Assert.That(completed, Is.Empty);
+      Assert.That(failed, Has.Count.EqualTo(1));
+      Assert.That(Directory.GetFileSystemEntries(moved), Is.EqualTo(new[] { Path.Join(moved, "other.bin") }));
+      Assert.That(afterRestart.GetInstallDirectory(App), Is.EqualTo(game));
+      Assert.That(afterRestart.GetInstallDirectory(OtherApp), Is.EqualTo(moved));
+      Assert.That(MoveFolders(to, ""), Is.Empty);
+    });
+  }
+
+  // The second app starts to move while the first is copied. Either all of it is done meanwhile, or only its start
+  [TestCase(true)]
+  [TestCase(false)]
+  public async Task TwoAppsWithOneFolderNameDoNotMix(bool waits)
+  {
+    var third = Path.Join(dir, "third", "steamapps");
+    var otherGame = Path.Join(third, "common", "Game");
+    Write(Path.Join(otherGame, "other.bin"), "another game");
+    WriteManifest(third, OtherApp);
+    await store.ReloadApps(third);
+
+    Task? other = null;
+    var firstIsDone = new ManualResetEventSlim();
+    Move(onProgress: (_) =>
+    {
+      if (other != null) return;
+      var started = new ManualResetEventSlim();
+      other = Task.Run(() => store.MoveInstalledApp(OtherApp, moved,
+        (_) => { started.Set(); if (!waits) firstIsDone.Wait(); }, (_) => { }, (_) => { }));
+      if (waits) other.Wait();
+      else started.Wait();
+    });
+    firstIsDone.Set();
+    other!.Wait();
+
+    var library = await DepotConfigStore.CreateAsync([from, to, third]);
+    var folder = library.GetInstallDirectory(App)!;
+    var otherFolder = library.GetInstallDirectory(OtherApp)!;
+    AssertGameIn(folder);
+    Assert.Multiple(() =>
+    {
+      Assert.That(File.ReadAllText(Path.Join(otherFolder, "other.bin")), Is.EqualTo("another game"));
+      Assert.That(folder, Is.EqualTo(waits ? game : moved));
+      Assert.That(otherFolder, Is.EqualTo(waits ? moved : otherGame));
+      Assert.That(MoveFolders(to, ""), Is.Empty);
+    });
+  }
+
+  [Test]
+  public async Task AnOldFolderThatAnotherAppUsesStays()
+  {
+    WriteManifest(from, OtherApp);
+
+    Move();
+
+    await AssertMoved();
+    AssertGameIn(game);
+    Assert.That(MoveFolders(from, ""), Is.Empty);
+  }
+
+  [Test]
+  public async Task AGameFolderOnAnotherDriveThanItsManifestIsStoredToo()
+  {
+    // In memory: a drive of its own that needs no root
+    var drive = Directory.CreateDirectory($"/dev/shm/steambus-move-{Guid.NewGuid()}").FullName;
+    try
+    {
+      Directory.Delete(Path.Join(to, "common"));
+      Directory.CreateSymbolicLink(Path.Join(to, "common"), drive);
+      var flushed = new List<string>();
+      OnFlush((folder) => { if (File.Exists(Path.Join(moved, "game.bin"))) flushed.Add(folder); });
+
+      Move();
+
+      await AssertMoved();
+      Assert.That(flushed, Is.SupersetOf(new[] { Path.Join(to, "common"), to }));
+      Assert.That(Path.Join(drive, "Game", "game.bin"), Does.Exist);
+    }
+    finally
+    {
+      Directory.Delete(drive, true);
+      File.Delete(Path.Join(to, "common"));
+    }
   }
 
   [TestCase(1)]
   [TestCase(2)]
+  public void WhatACrashLeftSetAsideComesBackOnlyIfItIsClear(int folders)
+  {
+    for (var i = 0; i < folders; i++)
+      Write(Path.Join(to, "common", $".steambus-move-replaced-{i}-Game", "notes.txt"), "not ours");
+    Write(Path.Join(to, "common", ".steambus-move-replaced-5-Other-Game", "notes.txt"), "another game");
+
+    Move(onProgress: (_) => Cancel());
+
+    AssertGameIn(game);
+    Assert.Multiple(() =>
+    {
+      Assert.That(File.Exists(Path.Join(moved, "notes.txt")), Is.EqualTo(folders == 1));
+      Assert.That(MoveFolders(to, "replaced"), Has.Length.EqualTo(folders == 1 ? 1 : 3));
+    });
+  }
+
+  [TestCase(1)]
+  [TestCase(2)]
+  [TestCase(3)]
   public void ADriveThatCannotStoreTheNewCopyKeepsTheOldOne(int failing)
   {
     Write(Path.Join(moved, "notes.txt"), "not ours");
@@ -298,7 +444,7 @@ public class MoveInstalledAppTests
   [Test]
   public async Task TheOldFilesStayUntilTheirDriveHasForgottenTheManifest()
   {
-    OnFlush((folder) => { if (folder == Path.Join(from, "common")) throw new IOException("drive error"); });
+    OnFlush((folder) => { if (folder == from) throw new IOException("drive error"); });
 
     Move();
 

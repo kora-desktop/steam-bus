@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Playtron.Plugin;
 using Steam.Config;
@@ -149,6 +150,11 @@ public class DepotConfigStore
     private readonly SemaphoreSlim fileLock = new(1, 1);
 
     private ConcurrentDictionary<uint, CancellationTokenSource> _moveCancellationTokenMap = [];
+
+    // Names of the directories a move works in, beside the app's own: .steambus-move-<use>-<time>-<directory name>
+    private const string MOVE_PREFIX = ".steambus-move-";
+    private const string OLD_DIRECTORY = "old";
+    private const string REPLACED_DIRECTORY = "replaced";
 
     DepotConfigStore()
     {
@@ -1206,13 +1212,12 @@ public class DepotConfigStore
             return;
         }
 
-        // Puts the destination back as it was, last step first
-        var undo = new Stack<Action>();
+        newInstallDirectory = Path.TrimEndingDirectorySeparator(newInstallDirectory);
+        AppMove? move = null;
 
         try
         {
-            if (!manifestPathMap.TryGetValue(appId, out var currentManifestPath) ||
-                !manifestExtraPathMap.TryGetValue(appId, out var currentExtraManifestPath))
+            if (!manifestPathMap.ContainsKey(appId) || !manifestExtraPathMap.ContainsKey(appId))
                 throw DbusExceptionHelper.ThrowAppNotInstalled();
 
             var currentInstallDirectory = GetInstallDirectory(appId);
@@ -1227,108 +1232,19 @@ public class DepotConfigStore
                 return;
             }
 
-            // The copy is made beside the destination. What an earlier move left there is not trusted: after a
-            // power cut a file can have the right size and time, and nothing in it
-            var copyDirectory = GetMoveDirectory(newInstallDirectory, "new");
-            if (Directory.Exists(copyDirectory))
-                Directory.Delete(copyDirectory, true);
-            undo.Push(() => { if (Directory.Exists(copyDirectory)) Directory.Delete(copyDirectory, true); });
-            Directory.CreateDirectory(copyDirectory);
+            ThrowIfUsedByAnotherApp(newInstallDirectory, appId);
+            WithLock(() => HandleLeftovers(newInstallDirectory));
 
-            var (directories, files) = ListInstallDirectory(currentInstallDirectory, cts.Token);
-            var totalItems = files.Count;
-            int processedItems = 0;
-
-            // Copy directories first
-            foreach (var directory in directories)
-            {
-                cts.Token.ThrowIfCancellationRequested();
-                Directory.CreateDirectory(Path.Combine(copyDirectory, directory));
-            }
-
-            // Copy files
-            var copied = new Dictionary<string, (long Size, DateTime WriteTime)>();
-            foreach (var file in files)
-            {
-                cts.Token.ThrowIfCancellationRequested();
-
-                string source = Path.Combine(currentInstallDirectory, file);
-                copied[file] = GetFileState(source);
-                File.Copy(source, Path.Combine(copyDirectory, file));
-
-                processedItems++;
-                int progress = (int)((double)processedItems / totalItems * 100);
-                OnMoveItemProgressed?.Invoke((appId.ToString(), progress));
-            }
-
-            // The old copy goes only once the drive really has the new one
-            Disk.Flush(copyDirectory);
-
-            foreach (var file in ListInstallDirectory(currentInstallDirectory, cts.Token).Files)
-            {
-                if (!copied.TryGetValue(file, out var state) || GetFileState(Path.Combine(currentInstallDirectory, file)) != state)
-                    throw new IOException($"{file} was changed during the move");
-                if (GetFileState(Path.Combine(copyDirectory, file)).Size != state.Size)
-                    throw new IOException($"The copy of {file} is not complete");
-            }
+            move = new AppMove(appId, currentInstallDirectory, newInstallDirectory, cts.Token);
+            CopyApp(move, (progress) => OnMoveItemProgressed?.Invoke((appId.ToString(), progress)));
+            CheckCopy(move);
 
             string? replacedDirectory = null;
+            WithLock(() => replacedDirectory = SwitchToCopy(move));
 
-            WithLock(() =>
-            {
-                cts.Token.ThrowIfCancellationRequested();
-
-                if (Directory.Exists(newInstallDirectory))
-                {
-                    replacedDirectory = GetMoveDirectory(newInstallDirectory, $"replaced-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
-                    Directory.Move(newInstallDirectory, replacedDirectory);
-                    undo.Push(() => Directory.Move(replacedDirectory, newInstallDirectory));
-                }
-                Directory.Move(copyDirectory, newInstallDirectory);
-                undo.Push(() => Directory.Move(newInstallDirectory, copyDirectory));
-
-                var newLibraryDirectory = Directory.GetParent(Directory.GetParent(newInstallDirectory)!.FullName)!.FullName;
-                var newManifestPath = Path.Join(newLibraryDirectory, $"appmanifest_{appId}.acf");
-                var newExtraManifestPath = newManifestPath.Replace(".acf", ".extra.acf");
-                foreach (var path in new[] { newManifestPath, newExtraManifestPath })
-                {
-                    var replaced = File.Exists(path) ? File.ReadAllBytes(path) : null;
-                    undo.Push(() =>
-                    {
-                        if (replaced == null) File.Delete(path);
-                        else File.WriteAllBytes(path, replaced);
-                    });
-                }
-                manifestMap[appId].SaveToFileWithAtomicRename(newManifestPath);
-                manifestExtraMap[appId].SaveToFileWithAtomicRename(newExtraManifestPath);
-                Disk.Flush(newLibraryDirectory);
-
-                // The switch: from here on the new copy is the game, and nothing undoes it
-                File.Delete(currentManifestPath);
-                undo.Clear();
-
-                manifestPathMap[appId] = newManifestPath;
-                manifestExtraPathMap[appId] = newExtraManifestPath;
-            });
-
-            try
-            {
-                File.Delete(currentExtraManifestPath);
-
-                // Under its new name nobody writes to it anymore
-                var oldDirectory = GetMoveDirectory(currentInstallDirectory, $"old-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
-                Directory.Move(currentInstallDirectory, oldDirectory);
-                // Without this a power cut could bring the old manifest back, but not the files
-                Disk.Flush(Directory.GetParent(oldDirectory)!.FullName);
-                RemoveMovedDirectory(oldDirectory, (file, state) => copied.TryGetValue(file, out var copy) && state == copy);
-            }
-            catch (Exception err)
-            {
-                Console.Error.WriteLine($"App:{appId} was moved, but its old directory {currentInstallDirectory} could not be removed: {err}");
-            }
-
+            RemoveOldDirectory(move);
             if (replacedDirectory != null)
-                RemoveMovedDirectory(replacedDirectory, (file, state) => copied.TryGetValue(file, out var copy) && state.WriteTime <= copy.WriteTime);
+                RemoveReplacedDirectory(move, replacedDirectory);
 
             OnMoveItemProgressed?.Invoke((appId.ToString(), 100));
             OnMoveItemCompleted?.Invoke((appId.ToString(), newInstallDirectory));
@@ -1336,19 +1252,19 @@ public class DepotConfigStore
         catch (OperationCanceledException)
         {
             Console.WriteLine("Operation cancelled, rolling back...");
-            UndoMove(undo);
+            RemoveCopy(move);
             OnMoveItemFailed?.Invoke((appId.ToString(), DbusErrors.MoveItemCancelled));
         }
         catch (DBusException err)
         {
             Console.Error.WriteLine($"DBus exception when moving item: {err}");
-            UndoMove(undo);
+            RemoveCopy(move);
             OnMoveItemFailed?.Invoke((appId.ToString(), err.ErrorName));
         }
         catch (Exception err)
         {
             Console.Error.WriteLine($"Exception when moving item: {err}");
-            UndoMove(undo);
+            RemoveCopy(move);
             OnMoveItemFailed?.Invoke((appId.ToString(), err.Message));
         }
         finally
@@ -1357,7 +1273,132 @@ public class DepotConfigStore
         }
     }
 
-    private static void UndoMove(Stack<Action> undo)
+    private sealed record AppMove(uint AppId, string OldDirectory, string NewDirectory, CancellationToken Token)
+    {
+        // Beside the new directory. Apps can share a directory name, so the id is in it
+        public string CopyDirectory { get; } = GetMoveDirectory(NewDirectory, $"new-{AppId}");
+
+        // The original files, as they were when they were copied
+        public Dictionary<string, FileState> Copied { get; } = [];
+    }
+
+    private readonly record struct FileState(long Size, DateTime WriteTime);
+
+    /// <summary>
+    /// Copies the app beside its new directory. What an earlier move left there is not trusted: after a power cut a
+    /// file can have the right size and time, and nothing in it
+    /// </summary>
+    private static void CopyApp(AppMove move, Action<double> onProgress)
+    {
+        if (Directory.Exists(move.CopyDirectory))
+            Directory.Delete(move.CopyDirectory, true);
+        Directory.CreateDirectory(move.CopyDirectory);
+
+        var (directories, files) = ListInstallDirectory(move.OldDirectory, move.Token);
+        foreach (var directory in directories)
+        {
+            move.Token.ThrowIfCancellationRequested();
+            Directory.CreateDirectory(Path.Combine(move.CopyDirectory, directory));
+        }
+
+        int processedItems = 0;
+        foreach (var file in files)
+        {
+            move.Token.ThrowIfCancellationRequested();
+
+            var source = Path.Combine(move.OldDirectory, file);
+            move.Copied[file] = GetFileState(source);
+            File.Copy(source, Path.Combine(move.CopyDirectory, file));
+
+            processedItems++;
+            onProgress((int)((double)processedItems / files.Count * 100));
+        }
+    }
+
+    /// <summary>
+    /// Throws unless the drive has the whole copy and the app is still what was copied
+    /// </summary>
+    private static void CheckCopy(AppMove move)
+    {
+        Disk.Flush(move.CopyDirectory);
+
+        foreach (var file in ListInstallDirectory(move.OldDirectory, move.Token).Files)
+        {
+            if (!move.Copied.TryGetValue(file, out var state) || GetFileState(Path.Combine(move.OldDirectory, file)) != state)
+                throw new IOException($"{file} was changed during the move");
+            if (GetFileState(Path.Combine(move.CopyDirectory, file)).Size != state.Size)
+                throw new IOException($"The copy of {file} is not complete");
+        }
+    }
+
+    /// <summary>
+    /// Makes the copy the app, or throws and leaves everything as it was. Needs the lock, also for what it undoes.
+    /// Returns the directory that was in the way, under its new name
+    /// </summary>
+    private string? SwitchToCopy(AppMove move)
+    {
+        var (appId, newDirectory) = (move.AppId, move.NewDirectory);
+        var newLibraryDirectory = GetLibraryDirectory(newDirectory);
+        var newManifestPath = Path.Join(newLibraryDirectory, $"appmanifest_{appId}.acf");
+        var newExtraManifestPath = newManifestPath.Replace(".acf", ".extra.acf");
+        var oldManifestPath = manifestPathMap[appId];
+        var oldExtraManifestPath = manifestExtraPathMap[appId];
+        string? replacedDirectory = null;
+
+        move.Token.ThrowIfCancellationRequested();
+        // It could have come while this app was copied
+        ThrowIfUsedByAnotherApp(newDirectory, appId);
+
+        var undo = new Stack<Action>();
+        try
+        {
+            if (Directory.Exists(newDirectory))
+            {
+                replacedDirectory = SetAside(newDirectory, REPLACED_DIRECTORY);
+                undo.Push(() => Directory.Move(replacedDirectory, newDirectory));
+            }
+            Directory.Move(move.CopyDirectory, newDirectory);
+            undo.Push(() => Directory.Move(newDirectory, move.CopyDirectory));
+
+            foreach (var path in new[] { newManifestPath, newExtraManifestPath })
+            {
+                var replaced = File.Exists(path) ? File.ReadAllBytes(path) : null;
+                undo.Push(() =>
+                {
+                    if (replaced == null) File.Delete(path);
+                    else File.WriteAllBytes(path, replaced);
+                });
+            }
+            manifestMap[appId].SaveToFileWithAtomicRename(newManifestPath);
+            manifestExtraMap[appId].SaveToFileWithAtomicRename(newExtraManifestPath);
+
+            // "common" can be on another drive than the manifests
+            Disk.Flush(Directory.GetParent(newDirectory)!.FullName);
+            Disk.Flush(newLibraryDirectory);
+
+            // The switch: from here on the new copy is the app, and nothing undoes it
+            File.Delete(oldManifestPath);
+        }
+        catch
+        {
+            UndoSwitch(undo);
+            throw;
+        }
+
+        manifestPathMap[appId] = newManifestPath;
+        manifestExtraPathMap[appId] = newExtraManifestPath;
+        try
+        {
+            File.Delete(oldExtraManifestPath);
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine($"Could not remove {oldExtraManifestPath}: {err}");
+        }
+        return replacedDirectory;
+    }
+
+    private static void UndoSwitch(Stack<Action> undo)
     {
         while (undo.TryPop(out var step))
         {
@@ -1373,42 +1414,177 @@ public class DepotConfigStore
     }
 
     /// <summary>
-    /// A directory beside an install directory that only a move uses. Steam finds games by their manifests, so it is
-    /// never taken for one
+    /// Removes the old directory of an app that has moved. If something in it can't be brought over, or another app
+    /// uses it, it stays
     /// </summary>
-    private static string GetMoveDirectory(string installDirectory, string use)
+    private void RemoveOldDirectory(AppMove move)
     {
-        var directory = new DirectoryInfo(installDirectory);
-        return Path.Join(directory.Parent!.FullName, $".steambus-move-{use}-{directory.Name}");
-    }
-
-    /// <summary>
-    /// Removes a directory that a move has replaced, unless the new copy lacks something that is in it
-    /// </summary>
-    private static void RemoveMovedDirectory(string directory, Func<string, (long Size, DateTime WriteTime), bool> isInNewCopy)
-    {
+        var directory = move.OldDirectory;
         try
         {
-            var kept = ListInstallDirectory(directory, CancellationToken.None).Files
-                .Find((file) => !isInNewCopy(file, GetFileState(Path.Combine(directory, file))));
-            if (kept != null)
-                Console.Error.WriteLine($"Keeping {directory}: the moved app does not have its {kept}");
-            else
-                Directory.Delete(directory, true);
+            var libraryDirectory = GetLibraryDirectory(directory);
+            WithLock(() =>
+            {
+                ThrowIfUsedByAnotherApp(directory, move.AppId);
+                // Under its new name nobody writes to it anymore
+                directory = SetAside(directory, OLD_DIRECTORY);
+            });
+
+            var late = FindFiles(directory, (file) => !IsAsCopied(file) || !IsInNewDirectory(file));
+            foreach (var file in late)
+                CopyLateFile(Path.Combine(directory, file), Path.Combine(move.NewDirectory, file));
+
+            // Without this a power cut could bring the old manifest back, but not the files
+            Disk.Flush(libraryDirectory);
+            if (late.Count > 0)
+                Disk.Flush(move.NewDirectory);
+
+            if (FindFiles(directory, (file) => !IsInNewDirectory(file)).FirstOrDefault() is { } missing)
+                throw new IOException($"The moved app does not have its {missing}");
+            Directory.Delete(directory, true);
         }
         catch (Exception err)
         {
-            Console.Error.WriteLine($"Could not remove all of {directory}: {err}");
+            Console.Error.WriteLine($"App:{move.AppId} was moved, but {directory} stays: {err}");
+        }
+
+        bool IsAsCopied(string file) =>
+            move.Copied.TryGetValue(file, out var state) && GetFileState(Path.Combine(directory, file)) == state;
+
+        // Some drives store write times in steps of two seconds
+        bool IsInNewDirectory(string file)
+        {
+            var path = Path.Combine(move.NewDirectory, file);
+            if (!File.Exists(path)) return false;
+            var (state, newState) = (GetFileState(Path.Combine(directory, file)), GetFileState(path));
+            return state.Size == newState.Size && (state.WriteTime - newState.WriteTime).Duration() <= TimeSpan.FromSeconds(2);
         }
     }
 
     /// <summary>
-    /// Size and write time of a file, or of the file a link leads to
+    /// Brings a file over that was written to the old directory after the copy was checked, unless the new one is newer
     /// </summary>
-    private static (long Size, DateTime WriteTime) GetFileState(string path)
+    private static void CopyLateFile(string source, string destination)
+    {
+        if (File.Exists(destination) && GetFileState(destination).WriteTime > GetFileState(source).WriteTime) return;
+
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        var temporaryFile = $"{destination}{MOVE_PREFIX}late";
+        File.Copy(source, temporaryFile, true);
+        File.Move(temporaryFile, destination, true);
+        Console.WriteLine($"Brought over {source}, it was written during the move");
+    }
+
+    /// <summary>
+    /// Removes what was at the new directory before, unless something in it is newer than the app or only there
+    /// </summary>
+    private static void RemoveReplacedDirectory(AppMove move, string directory)
+    {
+        try
+        {
+            var kept = FindFiles(directory, (file) =>
+            {
+                var path = Path.Combine(move.NewDirectory, file);
+                return !File.Exists(path) || GetFileState(Path.Combine(directory, file)).WriteTime > GetFileState(path).WriteTime;
+            }).FirstOrDefault();
+            if (kept != null)
+                throw new IOException($"The moved app does not have its {kept}");
+            Directory.Delete(directory, true);
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine($"App:{move.AppId} was moved, but {directory} stays: {err}");
+        }
+    }
+
+    private static void RemoveCopy(AppMove? move)
+    {
+        try
+        {
+            if (move != null && Directory.Exists(move.CopyDirectory))
+                Directory.Delete(move.CopyDirectory, true);
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine($"Could not remove all of {move?.CopyDirectory}: {err}");
+        }
+    }
+
+    /// <summary>
+    /// Logs what earlier moves left of an app's directory. If a crash came between the two renames of the switch, what
+    /// was in the directory gets its name back
+    /// </summary>
+    private static void HandleLeftovers(string installDirectory)
+    {
+        try
+        {
+            var directory = new DirectoryInfo(installDirectory);
+            if (!directory.Parent!.Exists) return;
+
+            var name = new Regex($"^{Regex.Escape(MOVE_PREFIX)}({OLD_DIRECTORY}|{REPLACED_DIRECTORY})-[0-9]+-{Regex.Escape(directory.Name)}$");
+            var leftovers = directory.Parent.GetDirectories($"{MOVE_PREFIX}*").Where((leftover) => name.IsMatch(leftover.Name)).ToList();
+            foreach (var leftover in leftovers)
+            {
+                var size = FindFiles(leftover.FullName, (_) => true).Sum((file) => new FileInfo(Path.Combine(leftover.FullName, file)).Length);
+                Console.WriteLine($"An earlier move left {leftover.FullName}, {size} bytes");
+            }
+
+            var replaced = leftovers.FindAll((leftover) => leftover.Name.StartsWith($"{MOVE_PREFIX}{REPLACED_DIRECTORY}-"));
+            if (replaced.Count == 1 && !Directory.Exists(installDirectory))
+                replaced[0].MoveTo(installDirectory);
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine($"Could not look at what earlier moves left of {installDirectory}: {err}");
+        }
+    }
+
+    /// <summary>
+    /// Throws if another app is installed in a directory. Apps can have the same directory name
+    /// </summary>
+    private static void ThrowIfUsedByAnotherApp(string installDirectory, uint appId)
+    {
+        var library = GetLibraryDirectory(installDirectory);
+        if (!Directory.Exists(library)) return;
+
+        foreach (var path in Directory.EnumerateFiles(library, "appmanifest_*.acf"))
+        {
+            if (path.EndsWith(".extra.acf")) continue;
+            var manifest = KeyValue.LoadFromString(File.ReadAllText(path));
+            if (manifest == null || manifest["appid"].AsUnsignedInteger() == appId) continue;
+            if (string.Equals(manifest[KEY_INSTALL_DIR].Value, Path.GetFileName(installDirectory), StringComparison.OrdinalIgnoreCase))
+                throw new IOException($"{installDirectory} is used by another app, see {path}");
+        }
+    }
+
+    // Steam's layout is <library>/common/<app>
+    private static string GetLibraryDirectory(string installDirectory) =>
+        Directory.GetParent(installDirectory)!.Parent!.FullName;
+
+    /// <summary>
+    /// A directory beside an install directory that only a move uses. Steam finds apps by their manifests, so it is
+    /// never taken for one
+    /// </summary>
+    private static string GetMoveDirectory(string installDirectory, string use) =>
+        Path.Join(Path.GetDirectoryName(installDirectory), $"{MOVE_PREFIX}{use}-{Path.GetFileName(installDirectory)}");
+
+    private static string SetAside(string installDirectory, string use)
+    {
+        var directory = GetMoveDirectory(installDirectory, $"{use}-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
+        Directory.Move(installDirectory, directory);
+        return directory;
+    }
+
+    private static List<string> FindFiles(string directory, Predicate<string> match) =>
+        ListInstallDirectory(directory, CancellationToken.None).Files.FindAll(match);
+
+    /// <summary>
+    /// State of a file, or of the file a link leads to
+    /// </summary>
+    private static FileState GetFileState(string path)
     {
         var file = (FileInfo?)File.ResolveLinkTarget(path, true) ?? new FileInfo(path);
-        return (file.Length, file.LastWriteTimeUtc);
+        return new FileState(file.Length, file.LastWriteTimeUtc);
     }
 
     /// <summary>
