@@ -311,6 +311,27 @@ public class MoveInstalledAppTests
   }
 
   [Test]
+  public async Task ALateFileThatIsStillBeingWrittenStays()
+  {
+    var late = Path.Join("saves", "slot2.dat");
+    OnFlush((folder) =>
+    {
+      if (folder == to) Write(Path.Join(game, late), "a la");
+      // The late file has been copied, but has not got its name yet
+      if (folder == Path.Join(moved, "saves")) Write(Path.Join(MoveFolders(from, "old")[0], late), "a late save");
+    });
+
+    Move();
+
+    await AssertMoved();
+    Assert.Multiple(() =>
+    {
+      Assert.That(Directory.GetFiles(Path.Join(moved, "saves")), Is.EqualTo(new[] { Path.Join(moved, "saves", "slot1.dat") }));
+      Assert.That(File.ReadAllText(Path.Join(MoveFolders(from, "old")[0], late)), Is.EqualTo("a late save"));
+    });
+  }
+
+  [Test]
   public async Task AnotherAppAtTheDestinationIsLeftAlone()
   {
     WriteManifest(to, OtherApp);
@@ -345,18 +366,19 @@ public class MoveInstalledAppTests
     await store.ReloadApps(third);
 
     Task? other = null;
+    var hasStarted = false;
+    var limit = TimeSpan.FromSeconds(20);
     var firstIsDone = new ManualResetEventSlim();
     Move(onProgress: (_) =>
     {
       if (other != null) return;
       var started = new ManualResetEventSlim();
       other = Task.Run(() => store.MoveInstalledApp(OtherApp, moved,
-        (_) => { started.Set(); if (!waits) firstIsDone.Wait(); }, (_) => { }, (_) => { }));
-      if (waits) other.Wait();
-      else started.Wait();
+        (_) => { started.Set(); if (!waits) firstIsDone.Wait(limit); }, (_) => { }, (_) => { }));
+      hasStarted = waits ? other.Wait(limit) : started.Wait(limit);
     });
     firstIsDone.Set();
-    other!.Wait();
+    Assert.That(hasStarted && other!.Wait(limit), Is.True);
 
     var library = await DepotConfigStore.CreateAsync([from, to, third]);
     var folder = library.GetInstallDirectory(App)!;
@@ -414,6 +436,8 @@ public class MoveInstalledAppTests
   {
     for (var i = 0; i < folders; i++)
       Write(Path.Join(to, "common", $".steambus-move-replaced-{i}-Game", "notes.txt"), "not ours");
+    // Its size can't be read
+    File.CreateSymbolicLink(Path.Join(to, "common", ".steambus-move-replaced-0-Game", "broken"), "nowhere");
     Write(Path.Join(to, "common", ".steambus-move-replaced-5-Other-Game", "notes.txt"), "another game");
 
     Move(onProgress: (_) => Cancel());

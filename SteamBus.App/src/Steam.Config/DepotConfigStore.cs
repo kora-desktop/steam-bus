@@ -1233,7 +1233,7 @@ public class DepotConfigStore
             }
 
             ThrowIfUsedByAnotherApp(newInstallDirectory, appId);
-            WithLock(() => HandleLeftovers(newInstallDirectory));
+            HandleLeftovers(newInstallDirectory);
 
             move = new AppMove(appId, currentInstallDirectory, newInstallDirectory, cts.Token);
             CopyApp(move, (progress) => OnMoveItemProgressed?.Invoke((appId.ToString(), progress)));
@@ -1466,12 +1466,25 @@ public class DepotConfigStore
     /// </summary>
     private static void CopyLateFile(string source, string destination)
     {
-        if (File.Exists(destination) && GetFileState(destination).WriteTime > GetFileState(source).WriteTime) return;
+        var state = GetFileState(source);
+        if (File.Exists(destination) && GetFileState(destination).WriteTime > state.WriteTime) return;
 
-        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        var directory = Path.GetDirectoryName(destination)!;
+        Directory.CreateDirectory(directory);
         var temporaryFile = $"{destination}{MOVE_PREFIX}late";
-        File.Copy(source, temporaryFile, true);
-        File.Move(temporaryFile, destination, true);
+        try
+        {
+            File.Copy(source, temporaryFile, true);
+            Disk.Flush(directory);
+            if (GetFileState(source) != state)
+                throw new IOException($"{source} is still being written");
+            File.Move(temporaryFile, destination, true);
+        }
+        catch
+        {
+            File.Delete(temporaryFile);
+            throw;
+        }
         Console.WriteLine($"Brought over {source}, it was written during the move");
     }
 
@@ -1511,10 +1524,10 @@ public class DepotConfigStore
     }
 
     /// <summary>
-    /// Logs what earlier moves left of an app's directory. If a crash came between the two renames of the switch, what
-    /// was in the directory gets its name back
+    /// If a crash came between the two renames of the switch, what was in the directory gets its name back. Logs what
+    /// else earlier moves left of it
     /// </summary>
-    private static void HandleLeftovers(string installDirectory)
+    private void HandleLeftovers(string installDirectory)
     {
         try
         {
@@ -1523,19 +1536,37 @@ public class DepotConfigStore
 
             var name = new Regex($"^{Regex.Escape(MOVE_PREFIX)}({OLD_DIRECTORY}|{REPLACED_DIRECTORY})-[0-9]+-{Regex.Escape(directory.Name)}$");
             var leftovers = directory.Parent.GetDirectories($"{MOVE_PREFIX}*").Where((leftover) => name.IsMatch(leftover.Name)).ToList();
+            var replaced = leftovers.FindAll((leftover) => leftover.Name.StartsWith($"{MOVE_PREFIX}{REPLACED_DIRECTORY}-"));
+            WithLock(() =>
+            {
+                if (replaced.Count != 1 || Directory.Exists(installDirectory)) return;
+                Directory.Move(replaced[0].FullName, installDirectory);
+                leftovers.Remove(replaced[0]);
+                Console.WriteLine($"{replaced[0].FullName} is {installDirectory} again, a move was cut off");
+            });
+
             foreach (var leftover in leftovers)
             {
-                var size = FindFiles(leftover.FullName, (_) => true).Sum((file) => new FileInfo(Path.Combine(leftover.FullName, file)).Length);
+                var size = FindFiles(leftover.FullName, (_) => true).Sum((file) => GetSize(Path.Combine(leftover.FullName, file)));
                 Console.WriteLine($"An earlier move left {leftover.FullName}, {size} bytes");
             }
-
-            var replaced = leftovers.FindAll((leftover) => leftover.Name.StartsWith($"{MOVE_PREFIX}{REPLACED_DIRECTORY}-"));
-            if (replaced.Count == 1 && !Directory.Exists(installDirectory))
-                replaced[0].MoveTo(installDirectory);
         }
         catch (Exception err)
         {
             Console.Error.WriteLine($"Could not look at what earlier moves left of {installDirectory}: {err}");
+        }
+
+        // A broken link has no size
+        static long GetSize(string path)
+        {
+            try
+            {
+                return GetFileState(path).Size;
+            }
+            catch (IOException)
+            {
+                return 0;
+            }
         }
     }
 
