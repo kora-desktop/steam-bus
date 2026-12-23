@@ -1523,7 +1523,8 @@ public class DepotConfigStore
                 Directory.Move(directory, kept);
                 return kept;
             }
-            catch (IOException err)
+            // The move is done, whatever stops the rename: without write permission it is no IOException
+            catch (Exception err)
             {
                 Console.Error.WriteLine($"Could not rename {directory} to {kept}: {err.Message}");
                 break;
