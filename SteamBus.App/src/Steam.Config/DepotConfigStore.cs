@@ -1523,7 +1523,7 @@ public class DepotConfigStore
                 Directory.Move(directory, kept);
                 return kept;
             }
-            // The move is done, whatever stops the rename: without write permission it is no IOException
+            // The move is done, whatever stops the rename. EPERM, as for an immutable folder, is no IOException
             catch (Exception err)
             {
                 Console.Error.WriteLine($"Could not rename {directory} to {kept}: {err.Message}");
