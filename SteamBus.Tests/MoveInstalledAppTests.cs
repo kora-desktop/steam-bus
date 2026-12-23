@@ -201,6 +201,20 @@ public class MoveInstalledAppTests
   }
 
   [Test]
+  public async Task AMoveIsDoneEvenIfWhatWasThereCannotBeRenamed()
+  {
+    WriteManifest(to, App);
+    Write(Path.Join(moved, "notes.txt"), "only here");
+    // After the switch: "common" may no longer be written to
+    OnFlush((folder) => { if (folder == from) File.SetUnixFileMode(Path.Join(to, "common"), ReadOnlyFolder); });
+
+    Move();
+
+    await AssertMoved();
+    Assert.That(File.ReadAllText(Path.Join(MoveFolders(to, "replaced").Single(), "notes.txt")), Is.EqualTo("only here"));
+  }
+
+  [Test]
   public void AFailedMoveLeavesTheDestinationAsItWas()
   {
     var newer = Path.Join(moved, "saves", "slot1.dat");

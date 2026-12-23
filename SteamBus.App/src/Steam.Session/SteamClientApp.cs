@@ -349,9 +349,8 @@ public class SteamClientApp
             startingTask.TrySetResult();
             startingTask = null;
 
-            // Create new update task in case steam client starts updating in the background
             updateStartedTask?.TrySetCanceled();
-            updateStartedTask = new();
+            updateStartedTask = null;
             updateEndedTask?.TrySetCanceled();
             updateEndedTask = null;
         }
@@ -454,6 +453,10 @@ public class SteamClientApp
         // Process steam client update
         if (line.Contains("Downloading update"))
         {
+            // A client that already runs downloads its next version for its next start. Nothing waits for that, and a
+            // client that is closed before then has not failed to update.
+            if (!updating && running && startingTask == null) return;
+
             var match = Regex.Match(line, @"\(([\d,]+) of ([\d,]+) (\w+)\)");
             string currentBytes = match.Success ? match.Groups[1].Value.Replace(",", "") : "0";
             string totalBytes = match.Success ? match.Groups[2].Value.Replace(",", "") : "0";

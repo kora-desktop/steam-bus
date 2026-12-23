@@ -194,6 +194,39 @@ public class ClientSetupTests
     Assert.That(signals.Last(), Is.EqualTo(new Signal("failed", Error: DbusErrors.DependencyError)));
   }
 
+  // What a client that was already running printed while a game ran (12-23 on a laptop)
+  static readonly string[] BackgroundDownload = [
+    "[2026-12-23 10:00:18] Background update loop checking for update. . .",
+    "[2026-12-23 10:00:18] Checking for available updates...",
+    "[2026-12-23 10:00:18] Downloaded new manifest: /steam_client_steamrt64 version 1797911173, installed version 1797451042, existing pending version 0",
+    "[2026-12-23 10:00:18] Downloading update (336 of 233,578 KB)...",
+    "[2026-12-23 10:00:24] Downloading update (233,578 of 233,578 KB)...",
+    "[2026-12-23 10:00:24] Download complete.",
+  ];
+
+  [Test]
+  public async Task ARunningClientClosedBeforeItInstalledItsNextVersionHasNotFailed()
+  {
+    var (app, signals) = await NewApp(defer: false);
+    app.OnClientOutput("steam.sh[1]: Running Steam on nixos 26.11 64-bit");
+    app.OnClientOutput("Starting steamwebhelper");
+    Assert.That(app.running, Is.True);
+
+    foreach (var line in BackgroundDownload) app.OnClientOutput(line);
+    Assert.That(app.updating, Is.False);
+
+    app.OnClientExited(0);
+    // Longer than an exit in the middle of an update takes to be settled
+    await Task.Delay(TimeSpan.FromSeconds(1));
+    Assert.That(signals, Is.Empty);
+
+    // The next start installs it before the client runs
+    app.OnClientOutput("steam.sh[2]: Running Steam on nixos 26.11 64-bit");
+    foreach (var line in FirstDownloadUntilInstalling) app.OnClientOutput(line);
+    Assert.That(app.updating, Is.True);
+    Assert.That(signals.Select(s => s.Kind), Is.EqualTo(new[] { "step" }));
+  }
+
   [Test]
   public async Task AClientThatExitsAfterItsDownloadFailedReportsADownloadFailure()
   {
