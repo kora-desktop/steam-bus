@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace SteamBus.Tests;
 
 /// <summary>
@@ -47,6 +49,7 @@ public class MoveInstalledAppTests
   [TearDown]
   public void RemoveDir()
   {
+    Disk.FlushDrive = Disk.SyncDrive;
     foreach (var folder in Directory.GetDirectories(dir, "*", SearchOption.AllDirectories))
       if (new DirectoryInfo(folder).LinkTarget == null)
         File.SetUnixFileMode(folder, ReadOnlyFolder | UnixFileMode.UserWrite);
@@ -68,6 +71,17 @@ public class MoveInstalledAppTests
       (progressed) => onProgress?.Invoke(progressed.progress),
       (done) => completed.Add(done.installFolder),
       (error) => failed.Add(error.error));
+
+  static string[] MoveFolders(string library, string use) =>
+    Directory.GetDirectories(Path.Join(library, "common"), $".steambus-move-{use}*");
+
+  // Runs before each time the move waits for a drive, with the folder it waits for
+  static void OnFlush(Action<string> action) =>
+    Disk.FlushDrive = (folder) =>
+    {
+      action(folder);
+      Disk.SyncDrive(folder);
+    };
 
   void Cancel() => store.CancelMoveInstalledApp(App).Wait();
 
@@ -97,7 +111,7 @@ public class MoveInstalledAppTests
       Assert.That(afterRestart.GetInstallDirectory(App), Is.EqualTo(moved));
       Assert.That(Manifest(from), Does.Not.Exist);
       Assert.That(ExtraManifest(to), Does.Exist);
-      Assert.That(Directory.GetFiles(moved, ".steambus*"), Is.Empty);
+      Assert.That(MoveFolders(to, "new"), Is.Empty);
     });
   }
 
@@ -112,6 +126,8 @@ public class MoveInstalledAppTests
       Assert.That(Manifest(from), Does.Exist);
       Assert.That(ExtraManifest(from), Does.Exist);
       Assert.That(Directory.GetFiles(to), Is.Empty);
+      Assert.That(MoveFolders(to, ""), Is.Empty);
+      Assert.That(MoveFolders(from, ""), Is.Empty);
     });
   }
 
@@ -132,6 +148,7 @@ public class MoveInstalledAppTests
       Assert.That(File.GetLastWriteTimeUtc(Path.Join(moved, "game.bin")), Is.EqualTo(Written));
       Assert.That(Path.Join(moved, "empty"), Does.Exist);
       Assert.That(game, Does.Not.Exist);
+      Assert.That(MoveFolders(from, ""), Is.Empty);
     });
   }
 
@@ -155,24 +172,52 @@ public class MoveInstalledAppTests
     Move();
 
     await AssertMoved();
+    Assert.That(MoveFolders(to, "replaced"), Is.Empty);
+  }
+
+  // After a power cut a file can have its size and write time, and nothing in it
+  [TestCase("Game")]
+  [TestCase(".steambus-move-new-Game")]
+  public async Task AFileOfAnEarlierMoveIsNotTrusted(string folder)
+  {
+    var size = "the whole game".Length;
+    Write(Path.Join(to, "common", folder, "game.bin"), new string('\0', size));
+
+    Move();
+
+    await AssertMoved();
+  }
+
+  [TestCase("saves/slot1.dat", 1)]
+  [TestCase("notes.txt", -1)]
+  public async Task WhatTheNewCopyLacksIsKeptBesideIt(string file, int days)
+  {
+    Write(Path.Join(moved, file), "only here", Written.AddDays(days));
+
+    Move();
+
+    await AssertMoved();
+    Assert.That(MoveFolders(to, "replaced"), Has.Length.EqualTo(1));
+    Assert.That(File.ReadAllText(Path.Join(MoveFolders(to, "replaced")[0], file)), Is.EqualTo("only here"));
   }
 
   [Test]
-  public void AFailedMoveRemovesOnlyWhatItCreated()
+  public void AFailedMoveLeavesTheDestinationAsItWas()
   {
-    var notOurs = Path.Join(moved, "saves", "notes.txt");
-    Write(notOurs, "not ours");
+    var newer = Path.Join(moved, "saves", "slot1.dat");
+    Write(newer, "a newer save", Written.AddDays(1));
     File.SetUnixFileMode(Path.Join(game, "game.bin"), UnixFileMode.None);
 
     Move();
 
     File.SetUnixFileMode(Path.Join(game, "game.bin"), UnixFileMode.UserRead);
     AssertNotMoved();
-    Assert.That(Directory.GetFiles(moved, "*", SearchOption.AllDirectories), Is.EqualTo(new[] { notOurs }));
+    Assert.That(Directory.GetFiles(moved, "*", SearchOption.AllDirectories), Is.EqualTo(new[] { newer }));
+    Assert.That(File.ReadAllText(newer), Is.EqualTo("a newer save"));
   }
 
   [Test]
-  public void ACancelledMoveRemovesOnlyWhatItCreated()
+  public void ACancelledMoveLeavesTheDestinationAsItWas()
   {
     var notOurs = Path.Join(moved, "notes.txt");
     Write(notOurs, "not ours");
@@ -222,6 +267,89 @@ public class MoveInstalledAppTests
   }
 
   [Test]
+  public async Task AFileWrittenAfterTheCheckIsKept()
+  {
+    OnFlush((folder) =>
+    {
+      if (folder == to) Write(Path.Join(game, "saves", "slot2.dat"), "a late save");
+    });
+
+    Move();
+
+    await AssertMoved();
+    Assert.That(MoveFolders(from, "old"), Has.Length.EqualTo(1));
+    Assert.That(File.ReadAllText(Path.Join(MoveFolders(from, "old")[0], "saves", "slot2.dat")), Is.EqualTo("a late save"));
+  }
+
+  [TestCase(1)]
+  [TestCase(2)]
+  public void ADriveThatCannotStoreTheNewCopyKeepsTheOldOne(int failing)
+  {
+    Write(Path.Join(moved, "notes.txt"), "not ours");
+    var flushes = 0;
+    OnFlush((_) => { if (++flushes == failing) throw new IOException("drive error"); });
+
+    Move();
+
+    AssertNotMoved();
+    Assert.That(Directory.GetFileSystemEntries(moved), Is.EqualTo(new[] { Path.Join(moved, "notes.txt") }));
+  }
+
+  [Test]
+  public async Task TheOldFilesStayUntilTheirDriveHasForgottenTheManifest()
+  {
+    OnFlush((folder) => { if (folder == Path.Join(from, "common")) throw new IOException("drive error"); });
+
+    Move();
+
+    await AssertMoved();
+    Assert.That(MoveFolders(from, "old"), Has.Length.EqualTo(1));
+    AssertGameIn(MoveFolders(from, "old")[0]);
+  }
+
+  [Test]
+  public void AFullDriveKeepsTheOldCopy()
+  {
+    File.WriteAllBytes(Path.Join(game, "large.bin"), new byte[4 << 20]);
+
+    // Like on a full drive, the file is cut off in the middle and the write fails
+    using (new FileSizeLimit(1 << 20))
+      Move();
+
+    AssertNotMoved();
+    Assert.That(moved, Does.Not.Exist);
+  }
+
+  [Test]
+  public async Task ASecondMoveOfTheSameGameIsRefused()
+  {
+    var started = false;
+
+    Move(onProgress: (_) =>
+    {
+      if (started) return;
+      started = true;
+      Task.Run(() => Move(Path.Join(dir, "third", "steamapps", "common", "Game"))).Wait();
+      Assert.That(failed, Is.EqualTo(new[] { DbusErrors.DownloadInProgress }));
+      failed.Clear();
+    });
+
+    await AssertMoved();
+    Assert.That(Path.Join(dir, "third"), Does.Not.Exist);
+  }
+
+  [Test]
+  public async Task ALinkBackToTheGameIsNotFollowed()
+  {
+    Directory.CreateSymbolicLink(Path.Join(game, "saves", "loop"), game);
+
+    Move();
+
+    await AssertMoved();
+    Assert.That(Path.Join(moved, "saves", "loop"), Does.Not.Exist);
+  }
+
+  [Test]
   public void AMoveToTheSameFolderKeepsTheGame()
   {
     Directory.CreateSymbolicLink(Path.Join(dir, "link"), Path.Join(dir, "first"));
@@ -235,19 +363,19 @@ public class MoveInstalledAppTests
       Assert.That(failed, Is.Empty);
       Assert.That(completed, Is.EqualTo(new[] { sameFolder }));
       Assert.That(Manifest(from), Does.Exist);
-      Assert.That(Directory.GetFiles(game, ".steambus*"), Is.Empty);
+      Assert.That(MoveFolders(from, ""), Is.Empty);
     });
   }
 
   [Test]
-  public void ADestinationThatLeadsBackToTheOldCopyIsRefused()
+  public async Task ADestinationThatLeadsBackToTheOldCopyIsReplaced()
   {
     Directory.CreateDirectory(moved);
     Directory.CreateSymbolicLink(Path.Join(moved, "saves"), Path.Join(game, "saves"));
 
     Move();
 
-    AssertNotMoved();
+    await AssertMoved();
   }
 
   [Test]
@@ -259,5 +387,39 @@ public class MoveInstalledAppTests
     Move();
 
     await AssertMoved();
+  }
+
+  /// <summary>
+  /// Makes writes past a size fail for this process
+  /// </summary>
+  sealed class FileSizeLimit : IDisposable
+  {
+    const int RLIMIT_FSIZE = 1;
+    const int SIGXFSZ = 25;
+
+    readonly PosixSignalRegistration ignored = PosixSignalRegistration.Create((PosixSignal)SIGXFSZ, (context) => context.Cancel = true);
+    readonly Limit before;
+
+    public FileSizeLimit(ulong bytes)
+    {
+      Assert.That(getrlimit(RLIMIT_FSIZE, out before), Is.Zero);
+      var limit = before with { Current = bytes };
+      Assert.That(setrlimit(RLIMIT_FSIZE, limit), Is.Zero);
+    }
+
+    public void Dispose()
+    {
+      Assert.That(setrlimit(RLIMIT_FSIZE, before), Is.Zero);
+      ignored.Dispose();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    record struct Limit(ulong Current, ulong Maximum);
+
+    [DllImport("libc", SetLastError = true)]
+    static extern int getrlimit(int resource, out Limit limit);
+
+    [DllImport("libc", SetLastError = true)]
+    static extern int setrlimit(int resource, in Limit limit);
   }
 }

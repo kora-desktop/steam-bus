@@ -234,14 +234,25 @@ static partial class Disk
   }
 
   /// <summary>
-  /// Waits until the drive an existing file is on has stored everything written to it so far
+  /// Waits until the drive a directory is on has stored everything written to it so far
   /// </summary>
-  public static void Flush(string filePath)
+  public static void Flush(string directory) => FlushDrive(directory);
+
+  // Tests make it fail
+  internal static Action<string> FlushDrive = SyncDrive;
+
+  internal static void SyncDrive(string directory)
   {
-    using var handle = File.OpenHandle(filePath);
-    if (syncfs(handle) != 0)
-      throw new IOException($"Could not write to the drive of {filePath}: {Marshal.GetLastPInvokeErrorMessage()}");
+    // File.OpenHandle does not open directories
+    using var handle = new SafeFileHandle(open(directory, O_CLOEXEC), true);
+    if (handle.IsInvalid || syncfs(handle) != 0)
+      throw new IOException($"Could not write to the drive of {directory}: {Marshal.GetLastPInvokeErrorMessage()}");
   }
+
+  const int O_CLOEXEC = 0x80000;
+
+  [DllImport("libc", SetLastError = true)]
+  private static extern int open(string path, int flags);
 
   [DllImport("libc", SetLastError = true)]
   private static extern int syncfs(SafeFileHandle fd);
