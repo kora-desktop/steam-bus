@@ -1494,25 +1494,52 @@ public class DepotConfigStore
     }
 
     /// <summary>
-    /// Removes what was at the new directory before, unless something in it is newer than the app or only there
+    /// Removes what was at the new directory before. If something in it is not in the app, it stays, under a name that
+    /// a person finds
     /// </summary>
     private static void RemoveReplacedDirectory(AppMove move, string directory)
     {
         try
         {
-            var kept = FindFiles(directory, (file) =>
-            {
-                var path = Path.Combine(move.NewDirectory, file);
-                return !File.Exists(path) || GetFileState(Path.Combine(directory, file)).WriteTime > GetFileState(path).WriteTime;
-            }).FirstOrDefault();
-            if (kept != null)
-                throw new IOException($"The moved app does not have its {kept}");
+            if (FindMissing(directory, move.NewDirectory) is { } missing)
+                throw new IOException($"The moved app does not have the same {missing}");
             Directory.Delete(directory, true);
         }
         catch (Exception err)
         {
-            Console.Error.WriteLine($"App:{move.AppId} was moved, but {directory} stays: {err}");
+            var kept = ShowKept(directory, move.NewDirectory);
+            Console.Error.WriteLine($"App:{move.AppId} was moved. What was in {move.NewDirectory} stays as {kept}: {err}");
         }
+    }
+
+    private static string ShowKept(string directory, string newDirectory)
+    {
+        for (var number = 1; number < 10; number++)
+        {
+            var kept = $"{newDirectory}{(number == 1 ? "" : $" {number}")} (before the move)";
+            if (Path.Exists(kept)) continue;
+            try
+            {
+                Directory.Move(directory, kept);
+                return kept;
+            }
+            catch (IOException err)
+            {
+                Console.Error.WriteLine($"Could not rename {directory} to {kept}: {err.Message}");
+                break;
+            }
+        }
+        return directory;
+    }
+
+    /// <summary>
+    /// The first file or directory that another directory does not have too
+    /// </summary>
+    private static string? FindMissing(string directory, string otherDirectory)
+    {
+        var (directories, files) = ListInstallDirectory(directory, CancellationToken.None);
+        return files.Find((file) => !HasSameFile(directory, otherDirectory, file))
+            ?? directories.Find((child) => !Directory.Exists(Path.Combine(otherDirectory, child)));
     }
 
     private static void RemoveCopy(AppMove? move)
@@ -1595,7 +1622,7 @@ public class DepotConfigStore
 
     /// <summary>
     /// Throws if a new directory can be the person's own. It is not if this app's manifest is in that library, or if
-    /// the app has every file in it
+    /// the app has everything in it
     /// </summary>
     private static void ThrowIfNotThisApp(string newDirectory, string oldDirectory, uint appId)
     {
@@ -1605,7 +1632,7 @@ public class DepotConfigStore
         var manifest = File.Exists(path) ? KeyValue.LoadFromString(File.ReadAllText(path)) : null;
         if (manifest != null && IsInstalledIn(manifest, newDirectory)) return;
 
-        if (FindFiles(newDirectory, (file) => !HasSameFile(newDirectory, oldDirectory, file)).Count > 0)
+        if (FindMissing(newDirectory, oldDirectory) != null)
             throw new IOException($"There is already another folder at {newDirectory}");
     }
 

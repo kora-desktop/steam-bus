@@ -166,20 +166,6 @@ public class MoveInstalledAppTests
     await AssertMoved();
   }
 
-  [TestCase("the new", 0)]
-  [TestCase("an older  save", -1)]
-  [TestCase("the oldest save", -1)]
-  public async Task AnotherFileOfTheGameAtTheDestinationIsReplaced(string content, int days)
-  {
-    WriteManifest(to, App);
-    Write(Path.Join(moved, "saves", "slot1.dat"), content, Written.AddDays(days));
-
-    Move();
-
-    await AssertMoved();
-    Assert.That(MoveFolders(to, "replaced"), Is.Empty);
-  }
-
   // After a power cut a file can have its size and write time, and nothing in it
   [TestCase("Game")]
   [TestCase(".steambus-move-new-2321470-Game")]
@@ -191,20 +177,27 @@ public class MoveInstalledAppTests
     Move();
 
     await AssertMoved();
+    Assert.That(Directory.GetDirectories(Path.Join(to, "common")), Is.EqualTo(new[] { moved }));
   }
 
-  [TestCase("saves/slot1.dat", 1)]
-  [TestCase("notes.txt", -1)]
-  public async Task WhatTheNewCopyLacksIsKeptBesideIt(string file, int days)
+  // The older saves are those of the same game that was played on another computer
+  [TestCase("saves/slot1.dat", "a newer save", 1)]
+  [TestCase("saves/slot1.dat", "the new", 0)]
+  [TestCase("saves/slot1.dat", "an older  save", -1)]
+  [TestCase("saves/slot1.dat", "the oldest save", -1)]
+  [TestCase("notes.txt", "only here", -1)]
+  public async Task WhatTheNewCopyLacksIsKeptBesideIt(string file, string content, int days)
   {
     WriteManifest(to, App);
-    Write(Path.Join(moved, file), "only here", Written.AddDays(days));
+    Write(Path.Join(moved, file), content, Written.AddDays(days));
+    // One from an earlier move
+    Directory.CreateDirectory($"{moved} (before the move)");
 
     Move();
 
     await AssertMoved();
-    Assert.That(MoveFolders(to, "replaced"), Has.Length.EqualTo(1));
-    Assert.That(File.ReadAllText(Path.Join(MoveFolders(to, "replaced")[0], file)), Is.EqualTo("only here"));
+    Assert.That(MoveFolders(to, "replaced"), Is.Empty);
+    Assert.That(File.ReadAllText(Path.Join($"{moved} 2 (before the move)", file)), Is.EqualTo(content));
   }
 
   [Test]
@@ -386,6 +379,18 @@ public class MoveInstalledAppTests
       Assert.That(File.ReadAllText(file), Is.EqualTo("my own"));
       Assert.That(File.ReadAllText(save), Is.EqualTo("my own too"));
     });
+  }
+
+  [Test]
+  public void AFolderOfThePersonWithOnlyFoldersIsLeftAlone()
+  {
+    var folder = Path.Join(moved, "screenshots", "2025");
+    Directory.CreateDirectory(folder);
+
+    Move();
+
+    AssertNotMoved();
+    Assert.That(folder, Does.Exist);
   }
 
   // The second app starts to move while the first is copied. Either all of it is done meanwhile, or only its start
