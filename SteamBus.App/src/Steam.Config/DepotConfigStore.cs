@@ -1234,6 +1234,7 @@ public class DepotConfigStore
 
             ThrowIfUsedByAnotherApp(newInstallDirectory, appId);
             HandleLeftovers(newInstallDirectory);
+            ThrowIfNotThisApp(newInstallDirectory, currentInstallDirectory, appId);
 
             move = new AppMove(appId, currentInstallDirectory, newInstallDirectory, cts.Token);
             CopyApp(move, (progress) => OnMoveItemProgressed?.Invoke((appId.ToString(), progress)));
@@ -1265,7 +1266,8 @@ public class DepotConfigStore
         {
             Console.Error.WriteLine($"Exception when moving item: {err}");
             RemoveCopy(move);
-            OnMoveItemFailed?.Invoke((appId.ToString(), err.Message));
+            var isFull = err.Message.Contains("No space left on device");
+            OnMoveItemFailed?.Invoke((appId.ToString(), isFull ? DbusErrors.NotEnoughSpace : err.Message));
         }
         finally
         {
@@ -1346,8 +1348,9 @@ public class DepotConfigStore
         string? replacedDirectory = null;
 
         move.Token.ThrowIfCancellationRequested();
-        // It could have come while this app was copied
+        // Either could have come while this app was copied
         ThrowIfUsedByAnotherApp(newDirectory, appId);
+        ThrowIfNotThisApp(newDirectory, move.OldDirectory, appId);
 
         var undo = new Stack<Action>();
         try
@@ -1451,14 +1454,16 @@ public class DepotConfigStore
         bool IsAsCopied(string file) =>
             move.Copied.TryGetValue(file, out var state) && GetFileState(Path.Combine(directory, file)) == state;
 
-        // Some drives store write times in steps of two seconds
-        bool IsInNewDirectory(string file)
-        {
-            var path = Path.Combine(move.NewDirectory, file);
-            if (!File.Exists(path)) return false;
-            var (state, newState) = (GetFileState(Path.Combine(directory, file)), GetFileState(path));
-            return state.Size == newState.Size && (state.WriteTime - newState.WriteTime).Duration() <= TimeSpan.FromSeconds(2);
-        }
+        bool IsInNewDirectory(string file) => HasSameFile(directory, move.NewDirectory, file);
+    }
+
+    // Some drives store write times in steps of two seconds
+    private static bool HasSameFile(string directory, string otherDirectory, string file)
+    {
+        var path = Path.Combine(otherDirectory, file);
+        if (!File.Exists(path)) return false;
+        var (state, otherState) = (GetFileState(Path.Combine(directory, file)), GetFileState(path));
+        return state.Size == otherState.Size && (state.WriteTime - otherState.WriteTime).Duration() <= TimeSpan.FromSeconds(2);
     }
 
     /// <summary>
@@ -1583,10 +1588,29 @@ public class DepotConfigStore
             if (path.EndsWith(".extra.acf")) continue;
             var manifest = KeyValue.LoadFromString(File.ReadAllText(path));
             if (manifest == null || manifest["appid"].AsUnsignedInteger() == appId) continue;
-            if (string.Equals(manifest[KEY_INSTALL_DIR].Value, Path.GetFileName(installDirectory), StringComparison.OrdinalIgnoreCase))
+            if (IsInstalledIn(manifest, installDirectory))
                 throw new IOException($"{installDirectory} is used by another app, see {path}");
         }
     }
+
+    /// <summary>
+    /// Throws if a new directory can be the person's own. It is not if this app's manifest is in that library, or if
+    /// the app has every file in it
+    /// </summary>
+    private static void ThrowIfNotThisApp(string newDirectory, string oldDirectory, uint appId)
+    {
+        if (!Directory.Exists(newDirectory)) return;
+
+        var path = Path.Join(GetLibraryDirectory(newDirectory), $"appmanifest_{appId}.acf");
+        var manifest = File.Exists(path) ? KeyValue.LoadFromString(File.ReadAllText(path)) : null;
+        if (manifest != null && IsInstalledIn(manifest, newDirectory)) return;
+
+        if (FindFiles(newDirectory, (file) => !HasSameFile(newDirectory, oldDirectory, file)).Count > 0)
+            throw new IOException($"There is already another folder at {newDirectory}");
+    }
+
+    private static bool IsInstalledIn(KeyValue manifest, string installDirectory) =>
+        string.Equals(manifest[KEY_INSTALL_DIR].Value, Path.GetFileName(installDirectory), StringComparison.OrdinalIgnoreCase);
 
     // Steam's layout is <library>/common/<app>
     private static string GetLibraryDirectory(string installDirectory) =>

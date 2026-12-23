@@ -119,7 +119,7 @@ public class MoveInstalledAppTests
     });
   }
 
-  void AssertNotMoved()
+  void AssertNotMoved(bool hasManifest = false)
   {
     AssertGameIn(game);
     Assert.Multiple(() =>
@@ -129,7 +129,7 @@ public class MoveInstalledAppTests
       Assert.That(store.GetInstallDirectory(App), Is.EqualTo(game));
       Assert.That(Manifest(from), Does.Exist);
       Assert.That(ExtraManifest(from), Does.Exist);
-      Assert.That(Directory.GetFiles(to), Is.Empty);
+      Assert.That(Directory.GetFiles(to), Is.EqualTo(hasManifest ? new[] { Manifest(to) } : []));
       Assert.That(MoveFolders(to, ""), Is.Empty);
       Assert.That(MoveFolders(from, ""), Is.Empty);
     });
@@ -169,8 +169,9 @@ public class MoveInstalledAppTests
   [TestCase("the new", 0)]
   [TestCase("an older  save", -1)]
   [TestCase("the oldest save", -1)]
-  public async Task AnotherFileAtTheDestinationIsReplaced(string content, int days)
+  public async Task AnotherFileOfTheGameAtTheDestinationIsReplaced(string content, int days)
   {
+    WriteManifest(to, App);
     Write(Path.Join(moved, "saves", "slot1.dat"), content, Written.AddDays(days));
 
     Move();
@@ -196,6 +197,7 @@ public class MoveInstalledAppTests
   [TestCase("notes.txt", -1)]
   public async Task WhatTheNewCopyLacksIsKeptBesideIt(string file, int days)
   {
+    WriteManifest(to, App);
     Write(Path.Join(moved, file), "only here", Written.AddDays(days));
 
     Move();
@@ -209,13 +211,14 @@ public class MoveInstalledAppTests
   public void AFailedMoveLeavesTheDestinationAsItWas()
   {
     var newer = Path.Join(moved, "saves", "slot1.dat");
+    WriteManifest(to, App);
     Write(newer, "a newer save", Written.AddDays(1));
     File.SetUnixFileMode(Path.Join(game, "game.bin"), UnixFileMode.None);
 
     Move();
 
     File.SetUnixFileMode(Path.Join(game, "game.bin"), UnixFileMode.UserRead);
-    AssertNotMoved();
+    AssertNotMoved(hasManifest: true);
     Assert.That(Directory.GetFiles(moved, "*", SearchOption.AllDirectories), Is.EqualTo(new[] { newer }));
     Assert.That(File.ReadAllText(newer), Is.EqualTo("a newer save"));
   }
@@ -224,11 +227,12 @@ public class MoveInstalledAppTests
   public void ACancelledMoveLeavesTheDestinationAsItWas()
   {
     var notOurs = Path.Join(moved, "notes.txt");
+    WriteManifest(to, App);
     Write(notOurs, "not ours");
 
     Move(onProgress: (_) => Cancel());
 
-    AssertNotMoved();
+    AssertNotMoved(hasManifest: true);
     Assert.Multiple(() =>
     {
       Assert.That(failed, Is.EqualTo(new[] { DbusErrors.MoveItemCancelled }));
@@ -354,6 +358,36 @@ public class MoveInstalledAppTests
     });
   }
 
+  // The names of the game's files, but older and with other contents
+  [TestCase(false)]
+  [TestCase(true)]
+  public void AFolderOfThePersonIsLeftAlone(bool arrivesDuringTheCopy)
+  {
+    var (file, save) = (Path.Join(moved, "game.bin"), Path.Join(moved, "saves", "slot1.dat"));
+    void WriteOwnFolder()
+    {
+      Write(file, "my own", Written.AddDays(-1));
+      Write(save, "my own too", Written.AddDays(-1));
+    }
+    if (!arrivesDuringTheCopy) WriteOwnFolder();
+    var progressed = false;
+
+    Move(onProgress: (_) =>
+    {
+      if (!progressed && arrivesDuringTheCopy) WriteOwnFolder();
+      progressed = true;
+    });
+
+    AssertNotMoved();
+    Assert.Multiple(() =>
+    {
+      Assert.That(progressed, Is.EqualTo(arrivesDuringTheCopy));
+      Assert.That(failed[0], Does.Contain(moved));
+      Assert.That(File.ReadAllText(file), Is.EqualTo("my own"));
+      Assert.That(File.ReadAllText(save), Is.EqualTo("my own too"));
+    });
+  }
+
   // The second app starts to move while the first is copied. Either all of it is done meanwhile, or only its start
   [TestCase(true)]
   [TestCase(false)]
@@ -455,13 +489,14 @@ public class MoveInstalledAppTests
   [TestCase(3)]
   public void ADriveThatCannotStoreTheNewCopyKeepsTheOldOne(int failing)
   {
+    WriteManifest(to, App);
     Write(Path.Join(moved, "notes.txt"), "not ours");
     var flushes = 0;
     OnFlush((_) => { if (++flushes == failing) throw new IOException("drive error"); });
 
     Move();
 
-    AssertNotMoved();
+    AssertNotMoved(hasManifest: true);
     Assert.That(Directory.GetFileSystemEntries(moved), Is.EqualTo(new[] { Path.Join(moved, "notes.txt") }));
   }
 
@@ -488,6 +523,18 @@ public class MoveInstalledAppTests
 
     AssertNotMoved();
     Assert.That(moved, Does.Not.Exist);
+  }
+
+  [Test]
+  public void AFullDriveHasAnErrorOfItsOwn()
+  {
+    // Every write to this device fails like one on a full drive
+    OnFlush((_) => File.WriteAllText("/dev/full", "x"));
+
+    Move();
+
+    AssertNotMoved();
+    Assert.That(failed, Is.EqualTo(new[] { DbusErrors.NotEnoughSpace }));
   }
 
   [Test]
