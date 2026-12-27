@@ -4,7 +4,6 @@ using SteamKit2;
 namespace SteamBus.Tests.Session;
 
 // sharedconfig.vdf roams to the user's other devices through Steam Cloud, so a sign-in here never touches it.
-// In this namespace for PrivateHome: the files live under the throwaway HOME.
 public class SharedConfigTests
 {
   const string Sub = "76561190000000000";
