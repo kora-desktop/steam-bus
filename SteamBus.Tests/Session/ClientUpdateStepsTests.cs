@@ -5,7 +5,6 @@ using Xdg.Directories;
 
 namespace SteamBus.Tests.Session;
 
-// In this namespace for PrivateHome: an update writes the client's depot config.
 public class ClientUpdateStepsTests
 {
   // A fresh install on a headless display (2026-10-28, bootstrapper from Steam 1.0.0.87), trimmed:

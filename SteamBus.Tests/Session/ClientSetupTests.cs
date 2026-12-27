@@ -5,7 +5,6 @@ using Xdg.Directories;
 
 namespace SteamBus.Tests.Session;
 
-// In this namespace for PrivateHome: an update writes the client's depot config.
 public class ClientSetupTests
 {
   static readonly DateTime Now = new(2026, 12, 3, 16, 0, 0, DateTimeKind.Utc);

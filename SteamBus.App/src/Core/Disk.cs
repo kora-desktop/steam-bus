@@ -10,7 +10,8 @@ static partial class Disk
 {
   public static bool IsMountPointMainDisk(string mountPoint)
   {
-    return mountPoint == "/" || mountPoint.StartsWith("/home") || mountPoint.StartsWith("/var/home");
+    return mountPoint == "/" || mountPoint.StartsWith("/home") || mountPoint.StartsWith("/var/home")
+      || mountPoint == Environment.GetEnvironmentVariable("HOME");
   }
 
   public static async Task<string> GetMountPath(string? deviceName = null)
