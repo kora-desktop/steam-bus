@@ -86,10 +86,7 @@ class SteamBus
 
         Console.WriteLine($"Drive:{driveInfo.Name} at Path:{driveInfo.Path} added");
 
-        var libraryConfig = await LibraryFoldersConfig.CreateAsync();
-        libraryConfig.AddDiskEntry(Regex.Unescape(driveInfo.Path));
-        libraryConfig.Save();
-
+        LibraryFoldersConfig.AddDrive(Regex.Unescape(driveInfo.Path));
         await depotConfigStore.Reload();
         client.EmitInstalledAppsUpdated();
       });
@@ -121,26 +118,11 @@ class SteamBus
       });
 
       var drives = await pluginManager.GetDrivesAsync();
-      var libraryConfig = await LibraryFoldersConfig.CreateAsync();
       foreach (var drive in drives)
       {
-        if (drive.NeedsFormatting) continue;
-
-        try
-        {
-          Console.WriteLine($"Verifying drive {drive.Name} is in library config");
-          libraryConfig.AddDiskEntry(Regex.Unescape(drive.Path));
-        }
-        catch (Exception err)
-        {
-          Console.Error.WriteLine($"Error adding drive to library, err:{err}");
-        }
+        if (!drive.NeedsFormatting) LibraryFoldersConfig.AddDrive(Regex.Unescape(drive.Path));
       }
-      libraryConfig.Save();
-
-      var directories = libraryConfig.GetInstallDirectories();
-      foreach (var dir in directories)
-        await depotConfigStore.ReloadApps(dir);
+      await depotConfigStore.Reload();
 
       await pluginManager.RegisterPluginAsync("inc.kora.SteamBus", path);
     }

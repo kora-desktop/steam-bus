@@ -196,6 +196,9 @@ public class SteamClientApp
         isLoggedIn = false;
         steamuiLogs.Delete();
 
+        // The client reads the list of libraries at its start
+        await LibraryFoldersConfig.CreateAsync();
+
         // Verify all installed apps have correct config so steam client does not set them to update pending
         appsDepotConfigStore.VerifyAppsOsConfig(accountId);
         if (!string.IsNullOrEmpty(forAppId))

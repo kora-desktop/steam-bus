@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using SteamKit2;
@@ -26,6 +27,9 @@ namespace Steam.Config;
 
 public class LibraryFoldersConfig
 {
+    // Mount points of the drives Playserve named
+    private static readonly ConcurrentDictionary<string, bool> drives = [];
+
     private KeyValue? data;
     public string path;
 
@@ -69,6 +73,15 @@ public class LibraryFoldersConfig
     }
 
     /// <summary>
+    /// Remembers a drive. Its library is listed once it has one, which only an app installed on it or
+    /// moved to it makes: until then nothing is written to the drive
+    /// </summary>
+    public static void AddDrive(string mountPoint)
+    {
+        if (!mountPoint.StartsWith("/etc")) drives[mountPoint] = true;
+    }
+
+    /// <summary>
     /// Returns the default path to libraryfolders.vdf: "~/.local/share/Steam/config/libraryfolders.vdf"
     /// </summary>
     /// <returns></returns>
@@ -94,14 +107,38 @@ public class LibraryFoldersConfig
         else
             await CreateFile();
 
-        var configDir = SteamConfig.GetConfigDirectory();
-        var hasMainMountPath = data?.Children.Any((c) => c["path"]?.AsString() == configDir) ?? false;
-        if (!hasMainMountPath)
+        var hasNewEntry = false;
+        if (!IsListed(SteamConfig.GetConfigDirectory()))
         {
             AddDiskEntry(await Disk.GetMountPath());
-            Save();
+            hasNewEntry = true;
         }
+
+        // Also lists again what a Steam client that did not know the library left out when it ended
+        foreach (var mountPoint in drives.Keys)
+        {
+            var library = LibraryPath(mountPoint);
+            if (IsListed(library) || !Directory.Exists(Path.Join(library, "steamapps"))) continue;
+
+            try
+            {
+                hasNewEntry = true;
+                AddDiskEntry(mountPoint);
+            }
+            catch (Exception err)
+            {
+                Console.Error.WriteLine($"Error adding drive to library, err:{err}");
+            }
+        }
+
+        if (hasNewEntry) Save();
     }
+
+    bool IsListed(string library) => data?.Children.Any((entry) => entry["path"]?.AsString() == library) ?? false;
+
+    // Steam's own directory on the main disk
+    static string LibraryPath(string mountPoint) =>
+        Disk.IsMountPointMainDisk(mountPoint) ? SteamConfig.GetConfigDirectory() : Path.Join(mountPoint, "SteamLibrary");
 
     /// <summary>
     /// Creates the file in case it didn't exist
@@ -128,22 +165,13 @@ public class LibraryFoldersConfig
     }
 
     /// <summary>
-    /// Adds an entry to the libraryfolders config
+    /// Adds an entry to the libraryfolders config and makes the library on the drive
     /// </summary>
     /// <param name="mountPoint"></param>
     public void AddDiskEntry(string mountPoint)
     {
-        if (mountPoint.StartsWith("/etc")) return;
-
-        string installPath;
-        bool isMainDisk = Disk.IsMountPointMainDisk(mountPoint);
-        if (isMainDisk)
-            installPath = SteamConfig.GetConfigDirectory();
-        else
-            installPath = Path.Join(mountPoint, "SteamLibrary");
-
-        // The folder and its config are still created for an existing entry, a previous attempt may have failed
-        var isNewEntry = data!.Children.Find((child) => child["path"].AsString() == installPath) == null;
+        var installPath = LibraryPath(mountPoint);
+        var isNewEntry = !IsListed(installPath);
         if (isNewEntry)
         {
             var index = data!.Children.Count.ToString();
@@ -164,39 +192,42 @@ public class LibraryFoldersConfig
         if (!Directory.Exists(steamappsFolder))
             Directory.CreateDirectory(steamappsFolder);
 
-        if (!isMainDisk)
-        {
-            var externalLibraryFoldersConfigFile = Path.Join(installPath, EXTERNAL_FILENAME);
-
-            if (!File.Exists(externalLibraryFoldersConfigFile))
-            {
-                var singleEntry = KeyValue.LoadFromString(DEFAULT_EXTERNAL_LIBRARY_FOLDERS_CONTENT)!;
-                Disk.EnsureParentFolderExists(externalLibraryFoldersConfigFile);
-                singleEntry.SaveToFileWithAtomicRename(externalLibraryFoldersConfigFile);
-            }
-        }
+        CreateLibraryFile(installPath);
 
         if (isNewEntry)
             Console.WriteLine($"Added {mountPoint} to steam library folder");
     }
 
+    static void CreateLibraryFile(string library)
+    {
+        var file = Path.Join(library, EXTERNAL_FILENAME);
+        if (library == SteamConfig.GetConfigDirectory() || File.Exists(file)) return;
+
+        Disk.EnsureParentFolderExists(file);
+        KeyValue.LoadFromString(DEFAULT_EXTERNAL_LIBRARY_FOLDERS_CONTENT)!.SaveToFileWithAtomicRename(file);
+    }
+
     /// <summary>
-    /// Get install directory
+    /// Get the install directory of the first library listed on a drive, and make it if it is gone
     /// </summary>
     /// <param name="mountPoint"></param>
     /// <returns></returns>
     public string? GetInstallDirectory(string mountPoint)
     {
+        var isMainDisk = Disk.IsMountPointMainDisk(mountPoint);
+
         foreach (var entry in data!.Children)
         {
             var path = entry["path"]?.AsString();
+            if (path == null) continue;
 
-            if (path?.Contains(mountPoint) == true)
-            {
-                var finalPath = Path.Join(path, "steamapps", "common");
-                Directory.CreateDirectory(finalPath);
-                return finalPath;
-            }
+            // With the slash: the library of a drive "Games1" is not on the drive "Games"
+            if (isMainDisk ? path != LibraryPath(mountPoint) : !path.StartsWith($"{mountPoint}/")) continue;
+
+            CreateLibraryFile(path);
+            var finalPath = Path.Join(path, "steamapps", "common");
+            Directory.CreateDirectory(finalPath);
+            return finalPath;
         }
 
         return null;
