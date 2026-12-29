@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Tmds.DBus;
 using SteamKit2;
@@ -350,9 +351,27 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
 
       // Counts as a running setup while the client's version is asked for, so a second request waits for it
       clientSetup = Task.Run(() => CheckAndSetUpClient());
+
+      // Not part of the setup, which has reported its end by then: a request that comes meanwhile would wait for another
+      if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64) _ = InstallArmLibraryAfter(clientSetup);
     }
 
     return Task.CompletedTask;
+  }
+
+  // Saves the first launch after a client setup the wait for this download
+  static async Task InstallArmLibraryAfter(Task setup)
+  {
+    try
+    {
+      await setup;
+      var root = SteamConfig.GetConfigDirectory();
+      if (ClientSetup.IsInstalled(root)) await ArmClientLibrary.UpdateForSetup(root, SteamClientApp.SteamLinksDirectory());
+    }
+    catch (Exception e)
+    {
+      Console.Error.WriteLine($"Could not install the Arm Steam client library after the client setup: {e}");
+    }
   }
 
   // Reports a setup that has nothing to do as finished, false when another setup reports its own end

@@ -871,7 +871,7 @@ public class SteamClientApp
     }
 
     // Where the client keeps its pid, its pipe and the links to its libraries
-    private static string SteamLinksDirectory()
+    internal static string SteamLinksDirectory()
     {
         var home = Environment.GetEnvironmentVariable("HOME") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         return Path.Join(home.TrimEnd('/'), ".steam");
