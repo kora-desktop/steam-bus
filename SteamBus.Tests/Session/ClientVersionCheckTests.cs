@@ -171,6 +171,8 @@ sealed class FakeManifestServer : IDisposable
   public ConcurrentDictionary<string, byte[]> Packages { get; } = new();
   // Reads requests and never answers
   public bool Hangs { get; init; }
+  // Sends half of a package, and the rest once this completes
+  public Task? PackageRest { get; init; }
   public string[] Requests => requests.ToArray();
 
   public void Dispose()
@@ -226,7 +228,14 @@ sealed class FakeManifestServer : IDisposable
         body ??= Encoding.UTF8.GetBytes("not found");
         var head = $"HTTP/1.1 {(found ? "200 OK" : "404 Not Found")}\r\nContent-Type: text/plain\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
         await stream.WriteAsync(Encoding.ASCII.GetBytes(head));
-        await stream.WriteAsync(body);
+        var sent = 0;
+        if (PackageRest != null && Packages.ContainsKey(name))
+        {
+          sent = body.Length / 2;
+          await stream.WriteAsync(body.AsMemory(0, sent));
+          await PackageRest.WaitAsync(stop.Token);
+        }
+        await stream.WriteAsync(body.AsMemory(sent));
       }
       catch (Exception)
       {

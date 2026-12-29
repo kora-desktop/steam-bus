@@ -9,7 +9,7 @@ public class ArmClientLibraryTests
   const string ManifestName = "steam_client_linuxarm64";
   const string PackageName = "bins_sdk_linuxarm64_linuxarm64.zip.b01057bb";
   static readonly TimeSpan Limit = TimeSpan.FromSeconds(10);
-  static readonly TimeSpan ManifestLimit = TimeSpan.FromMilliseconds(500);
+  static readonly TimeSpan StallLimit = TimeSpan.FromMilliseconds(500);
 
   string home = "";
   string root = "";
@@ -56,7 +56,7 @@ public class ArmClientLibraryTests
   }
 
   Task Update(params FakeManifestServer[] hosts) =>
-    ArmClientLibrary.Update(root, links, hosts.Select(host => host.Address).ToArray(), Limit, ManifestLimit);
+    ArmClientLibrary.Update(root, links, hosts.Select(host => host.Address).ToArray(), Limit, StallLimit);
 
   [Test]
   public async Task AMissingLibraryIsInstalledAndLinked()
@@ -154,6 +154,43 @@ public class ArmClientLibraryTests
 
     Assert.That(Linked, Is.EqualTo("library 6"));
     Assert.That(clock.Elapsed, Is.LessThan(TimeSpan.FromSeconds(5)));
+  }
+
+  [Test]
+  public async Task ADownloadThatStallsLeavesTimeForTheNextHost()
+  {
+    using var stalled = new FakeManifestServer { PackageRest = new TaskCompletionSource().Task };
+    using var cdn = new FakeManifestServer();
+    Serve(stalled, 6);
+    Serve(cdn, 6);
+    InstallClient(6);
+    InstallLibrary(5);
+
+    var clock = Stopwatch.StartNew();
+    await Update(stalled, cdn);
+
+    Assert.That(stalled.Requests, Does.Contain($"/{PackageName}"));
+    Assert.That(Linked, Is.EqualTo("library 6"));
+    Assert.That(clock.Elapsed, Is.LessThan(TimeSpan.FromSeconds(5)));
+  }
+
+  [Test]
+  public async Task ADownloadCarriesOnAfterALaunchStopsWaiting()
+  {
+    var rest = new TaskCompletionSource();
+    using var cdn = new FakeManifestServer { PackageRest = rest.Task };
+    Serve(cdn, 6);
+    InstallClient(6);
+    InstallLibrary(5);
+
+    await ArmClientLibrary.Update(root, links, [cdn.Address], TimeSpan.FromMilliseconds(300), Limit);
+    Assert.That(Linked, Is.EqualTo("library 5"));
+
+    rest.SetResult();
+    await Update(cdn);
+
+    Assert.That(Linked, Is.EqualTo("library 6"));
+    Assert.That(cdn.Requests, Is.EqualTo(new[] { $"/{ManifestName}", $"/{PackageName}" }));
   }
 
   [Test]
