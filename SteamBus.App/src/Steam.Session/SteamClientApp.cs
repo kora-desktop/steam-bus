@@ -390,6 +390,15 @@ public class SteamClientApp
                     {
                         await Task.Delay(2000);
 
+                        // A game may start as soon as the client is ready, and the client has its final version by now
+                        if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
+                        {
+                            var starting = readyTask;
+                            await ArmClientLibrary.UpdateForLaunch(SteamConfig.GetConfigDirectory(), SteamLinksDirectory());
+                            // The client exited meanwhile, which settled this start
+                            if (starting == null || readyTask != starting) return true;
+                        }
+
                         lastLoggedIn = DateTime.UtcNow;
                         isLoggedIn = true;
                         readyTask.TrySetResult();
@@ -861,12 +870,18 @@ public class SteamClientApp
         return false;
     }
 
+    // Where the client keeps its pid, its pipe and the links to its libraries
+    internal static string SteamLinksDirectory()
+    {
+        var home = Environment.GetEnvironmentVariable("HOME") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return Path.Join(home.TrimEnd('/'), ".steam");
+    }
+
     // Steam's client writes its pid to steam.pid and holds steam.pipe open while it runs. Like steam.sh, a pid
     // counts only while its process holds our pipe, so a recycled pid or another HOME's client never does.
     internal static int? RootClientId()
     {
-        var home = Environment.GetEnvironmentVariable("HOME") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var configDirectory = Path.Join(home.TrimEnd('/'), ".steam");
+        var configDirectory = SteamLinksDirectory();
         var pipe = Path.Join(configDirectory, "steam.pipe");
         try
         {

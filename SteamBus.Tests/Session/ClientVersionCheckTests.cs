@@ -152,7 +152,7 @@ public class ClientVersionCheckTests
   }
 }
 
-// Valve's client update host on localhost: serves manifests by name, 404 for the rest.
+// Valve's client update host on localhost: serves manifests and packages by name, 404 for the rest.
 sealed class FakeManifestServer : IDisposable
 {
   readonly TcpListener listener = new(IPAddress.Loopback, 0);
@@ -168,8 +168,11 @@ sealed class FakeManifestServer : IDisposable
 
   public Uri Address { get; }
   public ConcurrentDictionary<string, string> Manifests { get; } = new();
+  public ConcurrentDictionary<string, byte[]> Packages { get; } = new();
   // Reads requests and never answers
   public bool Hangs { get; init; }
+  // Sends half of a package, and the rest once this completes
+  public Task? PackageRest { get; init; }
   public string[] Requests => requests.ToArray();
 
   public void Dispose()
@@ -215,11 +218,24 @@ sealed class FakeManifestServer : IDisposable
           return;
         }
 
-        var found = Manifests.TryGetValue(path.TrimStart('/'), out var manifest);
-        var body = Encoding.UTF8.GetBytes(found ? manifest! : "not found");
+        var name = path.TrimStart('/');
+        var found = Packages.TryGetValue(name, out var body);
+        if (!found && Manifests.TryGetValue(name, out var manifest))
+        {
+          found = true;
+          body = Encoding.UTF8.GetBytes(manifest);
+        }
+        body ??= Encoding.UTF8.GetBytes("not found");
         var head = $"HTTP/1.1 {(found ? "200 OK" : "404 Not Found")}\r\nContent-Type: text/plain\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
         await stream.WriteAsync(Encoding.ASCII.GetBytes(head));
-        await stream.WriteAsync(body);
+        var sent = 0;
+        if (PackageRest != null && Packages.ContainsKey(name))
+        {
+          sent = body.Length / 2;
+          await stream.WriteAsync(body.AsMemory(0, sent));
+          await PackageRest.WaitAsync(stop.Token);
+        }
+        await stream.WriteAsync(body.AsMemory(sent));
       }
       catch (Exception)
       {
