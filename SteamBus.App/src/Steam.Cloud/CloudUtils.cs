@@ -26,6 +26,8 @@ public class CloudUtils
     {
         public List<RemoteCacheFile> missingLocal;
         public List<LocalFile> changedLocal;
+        // Whether one of changedLocal differs from its last sync, and not only from a newer one in the cloud.
+        public bool changedSinceSync;
         public ConflictDetails conflictDetails;
     }
 
@@ -98,14 +100,18 @@ public class CloudUtils
             if (!remoteFiles.TryGetValue(file.Key, out var remoteFile))
             {
                 res.changedLocal.Add(file.Value);
+                res.changedSinceSync = true;
             }
             else if (remoteFile.Time < file.Value.UpdateTime && remoteFile.Sha1() != file.Value.Sha1())
             {
                 res.changedLocal.Add(file.Value);
+                res.changedSinceSync = true;
             }
             else if (filePathToSha.TryGetValue(file.Key, out var sha) && sha != file.Value.Sha1())
             {
                 res.changedLocal.Add(file.Value);
+                // A save put back from a copy has an older time.
+                res.changedSinceSync |= remoteFile.Sha1() != file.Value.Sha1();
             }
 
             if (conflictDetails.local < file.Value.UpdateTime)

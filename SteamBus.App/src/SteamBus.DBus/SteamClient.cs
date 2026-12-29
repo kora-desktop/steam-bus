@@ -2116,7 +2116,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
       return;
     }
 
-    if (!force && changeNumber != null && changelist.current_change_number != changeNumber && analysis.changedLocal.Count > 0)
+    if (!force && changeNumber != null && changelist.current_change_number != changeNumber && analysis.changedSinceSync)
     {
       var local = analysis.conflictDetails.local;
       var remote = analysis.conflictDetails.remote;
