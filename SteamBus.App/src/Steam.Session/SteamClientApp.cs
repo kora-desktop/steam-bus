@@ -394,7 +394,7 @@ public class SteamClientApp
                         if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
                         {
                             var starting = readyTask;
-                            await ArmClientLibrary.Update(SteamConfig.GetConfigDirectory(), SteamLinksDirectory());
+                            await ArmClientLibrary.UpdateForLaunch(SteamConfig.GetConfigDirectory(), SteamLinksDirectory());
                             // The client exited meanwhile, which settled this start
                             if (starting == null || readyTask != starting) return true;
                         }
