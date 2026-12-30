@@ -158,6 +158,33 @@ public class ClientStartTests
   [Test, Timeout(60_000)]
   public async Task AQuitDuringAFailedAttemptIsNotFollowedByAnotherOne()
   {
+    CancellationToken shutdown = default;
+    await AssertNoOtherAttemptAfter(app =>
+    {
+      shutdown = app.RequestShutdown();
+      return Task.CompletedTask;
+    });
+    Assert.That(shutdown.IsCancellationRequested, Is.False);
+  }
+
+  // A sign-out, an account switch and disabling the client shut it down without a quit
+  [Test, Timeout(60_000)]
+  public Task AShutdownDuringAFailedAttemptIsNotFollowedByAnotherOne() => AssertNoOtherAttemptAfter(app =>
+  {
+    app.RunSteamShutdown();
+    return Task.CompletedTask;
+  });
+
+  // The other account's launch must not let the start of the one before it go on
+  [Test, Timeout(60_000)]
+  public Task ALaunchAfterAShutdownDoesNotBringBackTheFailedAttempt() => AssertNoOtherAttemptAfter(async app =>
+  {
+    app.RunSteamShutdown();
+    await app.WaitForPreviousClient();
+  });
+
+  async Task AssertNoOtherAttemptAfter(Func<SteamClientApp, Task> stop)
+  {
     var hold = Path.Join(scratch, "bin", "hold");
     File.WriteAllText(Path.Join(scratch, "bin", "already-running"), "1");
     File.WriteAllText(hold, "");
@@ -167,7 +194,7 @@ public class ClientStartTests
       var start = app.Start(0, "", "", offlineMode: false, waitForUi: false);
       await WaitUntil(() => File.Exists(Path.Join(scratch, "bin", "starts")), "the first attempt runs", 10);
 
-      var shutdown = app.RequestShutdown();
+      await stop(app);
       File.Delete(hold);
 
       string? error = null;
@@ -183,7 +210,6 @@ public class ClientStartTests
       Assert.That(error, Is.EqualTo(DbusErrors.DependencyError));
       Assert.That(Starts(), Is.EqualTo(1));
       Assert.That(app.running, Is.False);
-      Assert.That(shutdown.IsCancellationRequested, Is.False);
     }
     finally
     {

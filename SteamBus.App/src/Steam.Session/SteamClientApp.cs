@@ -78,6 +78,8 @@ public class SteamClientApp
     private readonly object shutdownLock = new();
     // A quit came after the last launch, so a start that failed is not tried again
     private bool quitSinceLaunch;
+    // Counts the shutdowns that began, such as a sign-out's: unlike a quit, a later launch does not take them back
+    private int shutdowns;
     private Task? updateInstalledWatchdog;
     private readonly object updateLock = new();
     private bool waitForUi = true;
@@ -163,14 +165,15 @@ public class SteamClientApp
     // checkForUpdate: the bootstrapper checks for an update at the start, for a client known to be outdated.
     public async Task Start(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi = true, bool checkForUpdate = false)
     {
-        for (var attempt = 1; !await TryStart(accountId, forAppId, username, offlineMode, waitForUi, checkForUpdate, attempt); attempt++)
+        var shutdownsBefore = Volatile.Read(ref shutdowns);
+        for (var attempt = 1; !await TryStart(accountId, forAppId, username, offlineMode, waitForUi, checkForUpdate, attempt, shutdownsBefore); attempt++)
             Console.WriteLine("Steam took its own bootstrapper for a running client, starting it again");
     }
 
     // The bootstrapper's update window holds steam.pipe until it has closed. When that takes longer than the start of
     // the client itself, the client finds the pipe open and the bootstrapper's pid in steam.pid, and exits.
-    // False for that exit, unless it was the last attempt or a quit came meanwhile.
-    private async Task<bool> TryStart(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi, bool checkForUpdate, int attempt)
+    // False for that exit, unless it was the last attempt or a quit or a shutdown came meanwhile.
+    private async Task<bool> TryStart(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi, bool checkForUpdate, int attempt, int shutdownsBefore)
     {
         this.forAppId = forAppId;
 
@@ -199,7 +202,7 @@ public class SteamClientApp
         RemoveLeftSharedMemory();
 
         // From here on a quit's shutdown waits for startingTask
-        if (attempt > 1 && QuitSinceLaunch()) throw DbusExceptionHelper.ThrowClientExited(ExitError);
+        if (attempt > 1 && StoppedSinceLaunch(shutdownsBefore)) throw DbusExceptionHelper.ThrowClientExited(ExitError);
 
         startingTask = new();
         runningTask = new();
@@ -305,7 +308,7 @@ public class SteamClientApp
                 await Task.WhenAny(foundRunning.Task, closed.Task, Task.Delay(LastOutputTimeout));
 
                 // The next attempt needs this client's state reset
-                if (foundRunning.Task.IsCompleted && await ExitedWithin([exited.Task], TimeSpan.FromSeconds(5)) && !QuitSinceLaunch()) return false;
+                if (foundRunning.Task.IsCompleted && await ExitedWithin([exited.Task], TimeSpan.FromSeconds(5)) && !StoppedSinceLaunch(shutdownsBefore)) return false;
             }
 
             Console.WriteLine($"Steam client exited before it started: {ExitError}");
@@ -719,9 +722,9 @@ public class SteamClientApp
         }
     }
 
-    private bool QuitSinceLaunch()
+    private bool StoppedSinceLaunch(int shutdownsBefore)
     {
-        lock (shutdownLock) return quitSinceLaunch;
+        lock (shutdownLock) return quitSinceLaunch || Volatile.Read(ref shutdowns) != shutdownsBefore;
     }
 
     // A launch keeps a client whose shutdown has not begun, and waits for one that is shutting down
@@ -1000,6 +1003,9 @@ public class SteamClientApp
 
     public bool RunSteamShutdown()
     {
+        // Also when no client runs, which is so between two attempts of a start
+        Interlocked.Increment(ref shutdowns);
+
         if (!running || OwnClientProcesses().Length == 0)
         {
             running = false;
