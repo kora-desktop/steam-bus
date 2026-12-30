@@ -20,6 +20,8 @@ public class SteamClientApp
     // A quit's shutdown takes up to 8 s and then 5 s to stop what is left
     internal TimeSpan PreviousClientExitTimeout { get; init; } = TimeSpan.FromSeconds(45);
 
+    private const int START_ATTEMPTS = 3;
+
     private const string COMMAND = "steam";
     private static string[] ARGUMENTS = [
         "-srt-logger-opened",
@@ -47,6 +49,8 @@ public class SteamClientApp
     private bool updateInstalled;
     // The bootstrapper's last download error, if no download finished since
     private string? downloadError;
+    // The client we are starting exited because it took another one to be running
+    private bool foundRunningClient;
     // What a client that exits before it runs or installs its update has failed with
     public string ExitError => downloadError ?? DbusErrors.DependencyError;
     private TaskCompletionSource? installedAfterExit;
@@ -118,6 +122,9 @@ public class SteamClientApp
     public static bool IsUpdateInstalledLine(string line) =>
         line.Contains("Update complete");
 
+    public static bool IsAlreadyRunningLine(string line) =>
+        line.Contains("Steam is already running, exiting");
+
     // The bootstrapper's own download errors. Offline it prints "Download failed: http error 0 (...)", no
     // HTTP status at all, and then "Steam needs to be online to update".
     public static string? DownloadErrorOf(string line)
@@ -152,11 +159,20 @@ public class SteamClientApp
     // checkForUpdate: the bootstrapper checks for an update at the start, for a client known to be outdated.
     public async Task Start(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi = true, bool checkForUpdate = false)
     {
+        for (var attempt = 1; !await TryStart(accountId, forAppId, username, offlineMode, waitForUi, checkForUpdate, attempt == START_ATTEMPTS); attempt++)
+            Console.WriteLine("Steam took its own bootstrapper for a running client, starting it again");
+    }
+
+    // The bootstrapper's update window holds steam.pipe until it has closed. When that takes longer than the start of
+    // the client itself, the client finds the pipe open and the bootstrapper's pid in steam.pid, and exits.
+    // False for that exit, unless it was the last attempt.
+    private async Task<bool> TryStart(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi, bool checkForUpdate, bool lastAttempt)
+    {
         this.forAppId = forAppId;
 
         if (startingTask != null) await startingTask.Task;
         await WaitForPreviousClient();
-        if (running) return;
+        if (running) return true;
 
         this.waitForUi = waitForUi;
 
@@ -178,7 +194,7 @@ public class SteamClientApp
 
         startingTask = new();
         runningTask = new();
-        clientExited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exited = clientExited = new(TaskCreationOptions.RunContinuationsAsynchronously);
         updateStartedTask = new();
         updateEndedTask = new();
         updateInstalledWatchdog = null;
@@ -188,6 +204,7 @@ public class SteamClientApp
         UpdateInstalledBeforeExit = false;
         updateInstalled = false;
         downloadError = null;
+        foundRunningClient = false;
 
         running = true;
         isReady = false;
@@ -274,11 +291,15 @@ public class SteamClientApp
 
         if (ExitedBeforeStart(completedTask, processEndTask, updating))
         {
+            // The next attempt needs this client's state reset
+            if (foundRunningClient && !lastAttempt && await ExitedWithin([exited.Task], TimeSpan.FromSeconds(5))) return false;
+
             Console.WriteLine($"Steam client exited before it started: {ExitError}");
             throw DbusExceptionHelper.ThrowClientExited(ExitError);
         }
 
         cts.Cancel();
+        return true;
     }
 
     // The client's exit cancels the tasks a start waits on, and can do so before its process is seen to end.
@@ -303,6 +324,8 @@ public class SteamClientApp
     internal void OnClientOutput(string line)
     {
         var hasRunningString = IsClientUiLine(line);
+
+        if (IsAlreadyRunningLine(line)) foundRunningClient = true;
 
         // An offline error stays the cause when the bootstrapper then reports the same failure in general terms
         if (DownloadErrorOf(line) is string lineError)

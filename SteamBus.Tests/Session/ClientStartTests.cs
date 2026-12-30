@@ -32,6 +32,12 @@ public class ClientStartTests
     fi
     here=$(dirname "$0")
     printf '%s\n' "$@" > "$here/arguments"
+    echo start >> "$here/starts"
+    # The client that finds its bootstrapper's update window still open
+    if [ "$(wc -l < "$here/starts")" -le "$(cat "$here/already-running" 2>/dev/null || echo 0)" ]; then
+      echo "Steam is already running, exiting (command line was forwarded)." >&2
+      exit 0
+    fi
     mkdir -p "$config"
     exec 3>>"$config/steam.pipe"
     # A segment it holds while it runs and leaves behind when it quits, like the real client
@@ -89,6 +95,46 @@ public class ClientStartTests
       await app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(10));
     }
   }
+
+  [TestCase(1)]
+  [TestCase(2)]
+  [Timeout(60_000)]
+  public async Task AClientThatTakesItsBootstrapperForARunningOneIsStartedAgain(int exits)
+  {
+    File.WriteAllText(Path.Join(scratch, "bin", "already-running"), $"{exits}");
+    var app = await CreateApp();
+    try
+    {
+      await app.Start(0, "", "", offlineMode: false, waitForUi: false).WaitAsync(TimeSpan.FromSeconds(20));
+      Assert.That(app.running, Is.True);
+      Assert.That(Starts(), Is.EqualTo(exits + 1));
+    }
+    finally
+    {
+      await app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(10));
+    }
+  }
+
+  [Test, Timeout(60_000)]
+  public async Task AClientThatAlwaysFindsARunningOneFailsToStart()
+  {
+    File.WriteAllText(Path.Join(scratch, "bin", "already-running"), "99");
+    var app = await CreateApp();
+    string? error = null;
+    try
+    {
+      await app.Start(0, "", "", offlineMode: false, waitForUi: false).WaitAsync(TimeSpan.FromSeconds(20));
+    }
+    catch (Tmds.DBus.DBusException e)
+    {
+      error = e.ErrorName;
+    }
+
+    Assert.That(error, Is.EqualTo(DbusErrors.DependencyError));
+    Assert.That(Starts(), Is.EqualTo(3));
+  }
+
+  int Starts() => File.ReadAllLines(Path.Join(scratch, "bin", "starts")).Length;
 
   [TestCase(false, false)]
   [TestCase(true, true)]
