@@ -11,6 +11,12 @@ namespace Steam.Content;
 public class AppDownloadOptions
 {
   public const string DEFAULT_BRANCH = "public";
+  // What a launch option's betakey calls the default branch
+  const string DEFAULT_BETA_KEY = "default";
+
+  // A launch option without a betakey is for every branch
+  public static bool IsForBranch(string? betaKey, string branch) =>
+    betaKey == null || branch == (betaKey == DEFAULT_BETA_KEY ? DEFAULT_BRANCH : betaKey);
 
   public List<(uint depotId, ulong manifestId)> DepotManifestIds;
   public string Branch = DEFAULT_BRANCH;
