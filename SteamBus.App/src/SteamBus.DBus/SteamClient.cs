@@ -842,7 +842,7 @@ class DBusSteamClient : IDBusSteamClient, IPlaytronPlugin, IAuthPasswordFlow, IA
 
         if (isDefault) defaultOptions.Add(entry);
 
-        if (entry["config"]?["betakey"]?.Value != null && installedInfo.Value.Branch != entry["config"]["betakey"].Value)
+        if (!AppDownloadOptions.IsForBranch(entry["config"]?["betakey"]?.Value, installedInfo.Value.Branch))
           continue;
       }
       // Put default options first
