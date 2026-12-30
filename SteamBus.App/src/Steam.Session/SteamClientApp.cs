@@ -21,6 +21,8 @@ public class SteamClientApp
     internal TimeSpan PreviousClientExitTimeout { get; init; } = TimeSpan.FromSeconds(45);
 
     private const int START_ATTEMPTS = 3;
+    // The client's exit can be seen before its last lines are, and a leftover bootstrapper can hold its stderr open
+    private static readonly TimeSpan LastOutputTimeout = TimeSpan.FromSeconds(2);
 
     private const string COMMAND = "steam";
     private static string[] ARGUMENTS = [
@@ -50,7 +52,7 @@ public class SteamClientApp
     // The bootstrapper's last download error, if no download finished since
     private string? downloadError;
     // The client we are starting exited because it took another one to be running
-    private bool foundRunningClient;
+    private TaskCompletionSource? foundRunningClient;
     // What a client that exits before it runs or installs its update has failed with
     public string ExitError => downloadError ?? DbusErrors.DependencyError;
     private TaskCompletionSource? installedAfterExit;
@@ -74,6 +76,8 @@ public class SteamClientApp
     // The shutdown a quit asked for, until it begins: a launch before then keeps the client
     private CancellationTokenSource? pendingShutdown;
     private readonly object shutdownLock = new();
+    // A quit came after the last launch, so a start that failed is not tried again
+    private bool quitSinceLaunch;
     private Task? updateInstalledWatchdog;
     private readonly object updateLock = new();
     private bool waitForUi = true;
@@ -159,19 +163,21 @@ public class SteamClientApp
     // checkForUpdate: the bootstrapper checks for an update at the start, for a client known to be outdated.
     public async Task Start(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi = true, bool checkForUpdate = false)
     {
-        for (var attempt = 1; !await TryStart(accountId, forAppId, username, offlineMode, waitForUi, checkForUpdate, attempt == START_ATTEMPTS); attempt++)
+        for (var attempt = 1; !await TryStart(accountId, forAppId, username, offlineMode, waitForUi, checkForUpdate, attempt); attempt++)
             Console.WriteLine("Steam took its own bootstrapper for a running client, starting it again");
     }
 
     // The bootstrapper's update window holds steam.pipe until it has closed. When that takes longer than the start of
     // the client itself, the client finds the pipe open and the bootstrapper's pid in steam.pid, and exits.
-    // False for that exit, unless it was the last attempt.
-    private async Task<bool> TryStart(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi, bool checkForUpdate, bool lastAttempt)
+    // False for that exit, unless it was the last attempt or a quit came meanwhile.
+    private async Task<bool> TryStart(uint accountId, string forAppId, string username, bool offlineMode, bool waitForUi, bool checkForUpdate, int attempt)
     {
         this.forAppId = forAppId;
 
         if (startingTask != null) await startingTask.Task;
-        await WaitForPreviousClient();
+        // Only the first attempt is a launch, another one must not cancel a quit that came since
+        if (attempt == 1) await WaitForPreviousClient();
+        else await WaitForEndingClient();
         if (running) return true;
 
         this.waitForUi = waitForUi;
@@ -192,6 +198,9 @@ public class SteamClientApp
         // Segments the clients before this one left behind, while none of ours runs
         RemoveLeftSharedMemory();
 
+        // From here on a quit's shutdown waits for startingTask
+        if (attempt > 1 && QuitSinceLaunch()) throw DbusExceptionHelper.ThrowClientExited(ExitError);
+
         startingTask = new();
         runningTask = new();
         var exited = clientExited = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -204,7 +213,7 @@ public class SteamClientApp
         UpdateInstalledBeforeExit = false;
         updateInstalled = false;
         downloadError = null;
-        foundRunningClient = false;
+        var foundRunning = foundRunningClient = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         running = true;
         isReady = false;
@@ -291,8 +300,13 @@ public class SteamClientApp
 
         if (ExitedBeforeStart(completedTask, processEndTask, updating))
         {
-            // The next attempt needs this client's state reset
-            if (foundRunningClient && !lastAttempt && await ExitedWithin([exited.Task], TimeSpan.FromSeconds(5))) return false;
+            if (attempt < START_ATTEMPTS)
+            {
+                await Task.WhenAny(foundRunning.Task, closed.Task, Task.Delay(LastOutputTimeout));
+
+                // The next attempt needs this client's state reset
+                if (foundRunning.Task.IsCompleted && await ExitedWithin([exited.Task], TimeSpan.FromSeconds(5)) && !QuitSinceLaunch()) return false;
+            }
 
             Console.WriteLine($"Steam client exited before it started: {ExitError}");
             throw DbusExceptionHelper.ThrowClientExited(ExitError);
@@ -325,7 +339,7 @@ public class SteamClientApp
     {
         var hasRunningString = IsClientUiLine(line);
 
-        if (IsAlreadyRunningLine(line)) foundRunningClient = true;
+        if (IsAlreadyRunningLine(line)) foundRunningClient?.TrySetResult();
 
         // An offline error stays the cause when the bootstrapper then reports the same failure in general terms
         if (DownloadErrorOf(line) is string lineError)
@@ -700,21 +714,33 @@ public class SteamClientApp
         {
             pendingShutdown?.Cancel();
             pendingShutdown = new();
+            quitSinceLaunch = true;
             return pendingShutdown.Token;
         }
+    }
+
+    private bool QuitSinceLaunch()
+    {
+        lock (shutdownLock) return quitSinceLaunch;
     }
 
     // A launch keeps a client whose shutdown has not begun, and waits for one that is shutting down
     public async Task WaitForPreviousClient()
     {
-        Task? ending;
         lock (shutdownLock)
         {
             if (pendingShutdown != null) Console.WriteLine("Keeping the steam client a quit was about to shut down");
             pendingShutdown?.Cancel();
             pendingShutdown = null;
-            ending = endingTask?.Task;
+            quitSinceLaunch = false;
         }
+        await WaitForEndingClient();
+    }
+
+    private async Task WaitForEndingClient()
+    {
+        Task? ending;
+        lock (shutdownLock) ending = endingTask?.Task;
         if (ending == null) return;
 
         Console.WriteLine("Waiting for the previous steam client to exit");

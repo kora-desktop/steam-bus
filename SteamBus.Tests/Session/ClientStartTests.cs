@@ -35,7 +35,10 @@ public class ClientStartTests
     echo start >> "$here/starts"
     # The client that finds its bootstrapper's update window still open
     if [ "$(wc -l < "$here/starts")" -le "$(cat "$here/already-running" 2>/dev/null || echo 0)" ]; then
-      echo "Steam is already running, exiting (command line was forwarded)." >&2
+      while [ -e "$here/hold" ]; do sleep 0.05; done
+      line="Steam is already running, exiting (command line was forwarded)."
+      # With late-line, it only comes once the client has exited
+      if [ -e "$here/late-line" ]; then (sleep 0.5; echo "$line" >&2) & else echo "$line" >&2; fi
       exit 0
     fi
     mkdir -p "$config"
@@ -132,6 +135,61 @@ public class ClientStartTests
 
     Assert.That(error, Is.EqualTo(DbusErrors.DependencyError));
     Assert.That(Starts(), Is.EqualTo(3));
+  }
+
+  [Test, Timeout(60_000)]
+  public async Task AClientWhoseLastLineComesAfterItsExitIsStartedAgain()
+  {
+    File.WriteAllText(Path.Join(scratch, "bin", "already-running"), "1");
+    File.WriteAllText(Path.Join(scratch, "bin", "late-line"), "");
+    var app = await CreateApp();
+    try
+    {
+      await app.Start(0, "", "", offlineMode: false, waitForUi: false).WaitAsync(TimeSpan.FromSeconds(20));
+      Assert.That(app.running, Is.True);
+      Assert.That(Starts(), Is.EqualTo(2));
+    }
+    finally
+    {
+      await app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(10));
+    }
+  }
+
+  [Test, Timeout(60_000)]
+  public async Task AQuitDuringAFailedAttemptIsNotFollowedByAnotherOne()
+  {
+    var hold = Path.Join(scratch, "bin", "hold");
+    File.WriteAllText(Path.Join(scratch, "bin", "already-running"), "1");
+    File.WriteAllText(hold, "");
+    var app = await CreateApp();
+    try
+    {
+      var start = app.Start(0, "", "", offlineMode: false, waitForUi: false);
+      await WaitUntil(() => File.Exists(Path.Join(scratch, "bin", "starts")), "the first attempt runs", 10);
+
+      var shutdown = app.RequestShutdown();
+      File.Delete(hold);
+
+      string? error = null;
+      try
+      {
+        await start.WaitAsync(TimeSpan.FromSeconds(20));
+      }
+      catch (Tmds.DBus.DBusException e)
+      {
+        error = e.ErrorName;
+      }
+
+      Assert.That(error, Is.EqualTo(DbusErrors.DependencyError));
+      Assert.That(Starts(), Is.EqualTo(1));
+      Assert.That(app.running, Is.False);
+      Assert.That(shutdown.IsCancellationRequested, Is.False);
+    }
+    finally
+    {
+      File.Delete(hold);
+      if (app.running) await app.ShutdownSteamWithTimeoutAsync(TimeSpan.FromSeconds(10));
+    }
   }
 
   int Starts() => File.ReadAllLines(Path.Join(scratch, "bin", "starts")).Length;
