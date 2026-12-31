@@ -10,7 +10,7 @@ namespace SteamBus.Tests.Session;
 public class OwnClientTests
 {
   // Like Steam's client: writes steam.pid and holds steam.pipe open; `-shutdown` asks the running client to quit
-  const string FakeSteam = """
+  internal const string FakeSteam = """
     #!/bin/sh
     config="$HOME/.steam"
     if [ "$1" = "-shutdown" ]; then
